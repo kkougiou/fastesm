@@ -1,6 +1,8 @@
 # fastesm <img src="man/figures/logo.png" align="right" height="138" alt="fastesm hex logo" />
 
-**Website:** [kkougiou.github.io/fastesm](https://kkougiou.github.io/fastesm/) · [Get started](https://kkougiou.github.io/fastesm/articles/fastesm.html) · [Reference](https://kkougiou.github.io/fastesm/reference/index.html) · [Benchmarks](https://kkougiou.github.io/fastesm/BENCHMARKS.html) · [ESM-verse Hub](https://kkougiou.github.io/esmverse/)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25688054.svg)](https://doi.org/10.5281/zenodo.25688054)
+
+**Website:** [kkougiou.github.io/fastesm](https://kkougiou.github.io/fastesm/) · [Get started](https://kkougiou.github.io/fastesm/articles/fastesm.html) · [Reference](https://kkougiou.github.io/fastesm/reference/index.html) · [ESM-verse Hub](https://kkougiou.github.io/esmverse/)
 
 `fastesm` provides a modular, compiled C++17 / OpenMP workflow for Ensembles of Small Models (ESMs), designed for modelling rare and data-limited species across multi-GCM climate scenarios and multi-taxon floras. It brings data preparation, predictor screening, spatial cross-validation, 12 bivariate learners, spatial null testing, explainability, extrapolation diagnostics, dispersal simulation, range cubes, and ODMAP v1.0 reporting into one shared-fold interface.
 
@@ -93,11 +95,11 @@ points(pres, pch = 21, bg = "#9C1C30", col = "white", cex = 1.1)
 
 *Projected suitability surface (`suit_r`) and simulated occurrences (`pres`) from the example above (`ggplot2` rendering; `terra::plot()` displays the same surface in base graphics).*
 
-## Ecosystem & Benchmarks
+## Ecosystem & Interoperability
 
 `fastesm` builds directly upon the ecological modelling foundations of `ecospat`, `biomod2`, `flexsdm`, `CAST`, `blockCV`, `collinear`, `usdm`, `enmpa`, `ENMTools`, `ntbox`, `CENFA`, `RRgeo`, `terra`, and `sf`, and is designed to complement and interoperate with them. Standalone diagnostics such as `esm_calc_shape()`, `esm_aoa()`, `esm_sfbi()`, and `esm_proc()` also accept standard R vectors, matrices, and `SpatRaster` inputs directly.
 
-Reproducible runtime, memory, and numerical agreement benchmarks (including cases where lightweight R learners are comparable or faster) are documented in [BENCHMARKS.md](BENCHMARKS.md). Full software acknowledgements and primary references live in [REFERENCES.md](REFERENCES.md) and can be exported from any result object via `esmverse::esmverse_cite()`.
+Full software acknowledgements and primary references live in [REFERENCES.md](REFERENCES.md) and can be exported from any result object via `esmverse::esmverse_cite()`.
 
 ## Documentation
 
@@ -106,7 +108,7 @@ Reproducible runtime, memory, and numerical agreement benchmarks (including case
 - [2. Cross-validation, multi-learner ESMs, nulls, and Shapley](https://kkougiou.github.io/fastesm/articles/02-cv-multilearner-esms-and-explainability.html)
 - [3. Multi-scenario projection, extrapolation, and range cubes](https://kkougiou.github.io/fastesm/articles/03-projection-extrapolation-and-cubes.html)
 - [4. Niche dynamics, dispersal, ODMAP v1.0, and prediction scales](https://kkougiou.github.io/fastesm/articles/04-niche-dispersal-odmap-and-scales.html)
-- [Function Reference](https://kkougiou.github.io/fastesm/reference/index.html) · [Changelog](https://kkougiou.github.io/fastesm/news/index.html) · [Benchmarks](https://kkougiou.github.io/fastesm/BENCHMARKS.html) · [References](REFERENCES.md)
+- [Function Reference](https://kkougiou.github.io/fastesm/reference/index.html) · [Changelog](https://kkougiou.github.io/fastesm/news/index.html) · [References](REFERENCES.md)
 
 ## Data Attribution & Licence
 

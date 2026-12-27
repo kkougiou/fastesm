@@ -141,7 +141,7 @@ home:
   links:
     - text: R-universe
       href: https://kkougiou.r-universe.dev
-    - text: GitHub releases and Zenodo archive links
+    - text: "Zenodo archive (DOI: 10.5281/zenodo.25688054)"
+      href: https://doi.org/10.5281/zenodo.25688054
+    - text: GitHub releases
       href: https://github.com/kkougiou/fastesm/releases
-    - text: Full benchmark tables
-      href: BENCHMARKS.html

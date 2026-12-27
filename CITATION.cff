@@ -2,6 +2,7 @@ cff-version: 1.2.0
 message: "If you use this software in your research, please cite it as below."
 title: "fastesm: Fast, Exact, Region-Agnostic Multi-Algorithm Ensembles of Small Models"
 version: 2.4.0
+doi: 10.5281/zenodo.25688054
 license: GPL-3.0-only
 repository-code: "https://github.com/kkougiou/fastesm"
 url: "https://kkougiou.github.io/fastesm"
@@ -17,5 +18,4 @@ keywords:
   - Conservation Biogeography
   - C++17
   - R package
-
 date-released: 2026-12-27
