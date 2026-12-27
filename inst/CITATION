@@ -1,0 +1,20 @@
+bibentry(
+  bibtype = "Manual",
+  header  = "To cite fastesm in publications, please use:",
+  title   = "fastesm: Fast, Exact, Region-Agnostic Multi-Algorithm Ensembles of Small Models",
+  author  = person("Konstantinos", "Kougioumoutzis", email = "kkougiou@aua.gr",
+                   comment = c(ORCID = "0000-0002-6938-3025")),
+  year    = "2026",
+  note    = paste("R package version", meta$Version),
+  url     = "https://github.com/kkougiou/fastesm",
+  footer  = paste(
+    "Please cite the methods and upstream packages used in your analysis.",
+    "References include ecospat (Di Cola et al., 2017, and Broennimann et al., 2026), ESMs",
+    "(Breiner et al., 2015, 2018), flexsdm (Velazco et al., 2022, 2024), biomod2 (Thuiller et al., 2009; Gu\u00e9guen et al., 2026),",
+    "CAST (Meyer et al., 2026), area of applicability (Meyer & Pebesma, 2021), blockCV (Valavi et al., 2019),",
+    "usdm (Naimi, 2023), disdat (Elith et al., 2020), ALE (Apley & Zhu, 2020),",
+    "ensemble variance partitioning (Thuiller et al., 2019), and RMMS (Merow et al., 2019).",
+    "For Firth regression, cite Firth (1993) and Kosmidis & Firth (2009). For point processes,",
+    "see Berman & Turner (1992), Warton & Shepherd (2010), and Renner et al. (2015)."
+  )
+)

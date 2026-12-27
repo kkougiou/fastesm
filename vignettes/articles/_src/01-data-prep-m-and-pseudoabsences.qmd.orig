@@ -1,0 +1,812 @@
+---
+title: "1. Data preparation, accessible area M, and pseudo-absences"
+format: html
+---
+
+::: {.callout-note}
+## Virtual Crete Flora teaching dataset
+All species records (`Creta_orophila`, `Creta_sitiae`, `Creta_messarae`, and the other nine `Creta_*` taxa), climate projections, and reserve boundaries used across these guides are **virtual (simulated)** teaching datasets built on 250 m Crete topography (`EPSG:2100`, Greek Grid). They are not real Cretan endemic plants.
+
+**Crete elevation data**
+
+produced using Copernicus WorldDEM™-90 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved.
+
+The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM™-90.
+
+GPL-3 covers the package code. The Copernicus licence governs the elevation data and their derivatives. If you grant others the right to distribute the original or modified data or communicate them to the public, you must bind them to Article 6(a)–(d), including the applicable source and liability notices and the prohibition on implying official endorsement.
+:::
+
+Sound species distribution modelling starts well before fitting a model. Misaligned raster extents, duplicate or offshore occurrence records, an overly wide calibration extent, or unmodelled survey bias can distort every downstream accuracy metric and climate projection. This guide walks through a self-contained Crete workflow covering preflight raster checks, occurrence cleaning, spatial thinning selection, accessible-area (**M**) delineation including metric alpha-hulls, 13 pseudo-absence strategies, inferred target-group absences, and post-hoc habitat masking.
+
+## 1. Load Crete predictors and run a preflight check
+
+One call to `esmverse::crete_load_env(include_relief = TRUE)` loads the aligned 1 km current predictors (`$current`), four future scenarios (`$scenarios`), and the 250 m Copernicus WorldDEM™-90 elevation raster (`$relief`) used by `fastrelief`. Always run `esm_preflight()` first so coordinate-system, extent, resolution, or missing-value mismatches are caught before sampling begins.
+
+```{r}
+library(fastesm)
+library(esmverse)
+library(fastrelief)
+library(terra)
+library(sf)
+
+env <- crete_load_env(include_relief = TRUE)
+data("crete_focal_raw", package = "esmverse")
+data("crete_occurrences", package = "esmverse")
+data("crete_target_group", package = "esmverse")
+data("crete_boundary", package = "esmverse")
+
+pf <- esm_preflight(
+  env_baseline = env$current,
+  scenarios = env$scenarios
+)
+pf$pass
+```
+
+```{r}
+#| echo: false
+#| results: asis
+tbl_pf <- data.frame(
+  `Slot / Call` = c(
+    "`env$current`", "`env$scenarios`", "`env$relief`",
+    "`pf$pass`", "`pf$layer_stats`"
+  ),
+  `Type & size` = c(
+    sprintf("SpatRaster (%d x %d, %d layers, 1 km)", nrow(env$current), ncol(env$current), nlyr(env$current)),
+    sprintf("named list (%d aligned future SpatRasters)", length(env$scenarios)),
+    sprintf("SpatRaster (%d x %d, 250 m DEM)", nrow(env$relief), ncol(env$relief)),
+    sprintf("logical (%s)", as.character(pf$pass)),
+    sprintf("data.frame (%d checked layers)", nrow(pf$layer_stats))
+  ),
+  `Description` = c(
+    "Baseline 1 km predictors (`temp`, `temp_warm`, `prec`, UNEP `P/PET` moisture-index `aridity` where higher values are moister, `slope`, `northness`, `soil_ph`, `dist_road`).",
+    "Four future 1 km scenario rasters (`gcm1_ssp245`, `gcm2_ssp245`, `gcm1_ssp585`, `gcm2_ssp585`).",
+    "250 m Copernicus WorldDEM™-90 surface passed directly to `fastrelief::biodiv_relief()`.",
+    "Single pass/fail check confirming identical CRS, grid geometry, and valid cell masks.",
+    "Layer-by-layer table of finite cell counts, missing-value shares, and predictor ranges."
+  ),
+  check.names = FALSE
+)
+cat(paste(knitr::kable(tbl_pf, format = "pipe"), collapse = "\n"), "\n")
+```
+
+Inspecting the first rows of `pf$layer_stats` confirms exact finite cell counts and physical ranges directly inside the returned preflight table:
+
+```{r}
+#| echo: false
+#| results: asis
+pf_show <- utils::head(pf$layer_stats, 6L)
+for (cn in names(pf_show)) if (is.numeric(pf_show[[cn]])) pf_show[[cn]] <- round(pf_show[[cn]], 2)
+cat(paste(knitr::kable(pf_show, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+We precompute the SwissTopo/Imhof topographic relief once via `fastrelief::biodiv_relief()` (`relief_style = "hypso_swiss"`) and reuse it across every map in this article.
+
+```{r}
+#| label: map-crete-temp
+#| code-fold: true
+#| code-summary: "Show Crete baseline climate map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Baseline synthetic mean annual temperature across Crete (EPSG:2100, 1 km) using a cool-to-warm spectral ramp draped over 250 m SwissTopo/Imhof Copernicus DEM GLO-90 relief."
+#| fig-alt: "Map of Crete showing baseline mean annual temperature draped over 250 m topographic relief, with cooler blue mountain summits and warmer orange-red coastal lowlands."
+rel_crete <- biodiv_relief(
+  env$relief,
+  relief_style = "hypso_swiss",
+  sea_style = "coastal",
+  z_factor = 3.2,
+  shade_k = c(0.24, 0.92),
+  local_relief_radius_m = 3000,
+  n_threads = 2L
+)
+
+temp_pal <- rev(biodiv_palette("spectral_diverging", 100L))
+
+mp_temp <- biodiv_map_continuous(
+  env$current[["temp"]],
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = temp_pal,
+  limits = c(4, 20),
+  breaks = c(5, 8, 11, 14, 17, 20),
+  overlay_alpha = 0.66,
+  legend_title = "Mean annual temperature (deg C)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)
+mp_temp
+```
+
+## 2. Clean raw occurrences and choose a thinning distance
+
+Raw occurrence tables routinely contain duplicate coordinates, points falling slightly offshore into sea `NA` cells, and dense road-side clusters that inflate spatial autocorrelation. `esm_clean_occurrences()` removes offshore and duplicate points in one call, while `esm_select_thinning()` evaluates candidate spatial thinning distances and balances spatial autocorrelation reduction (mean absolute Moran's *I*) against retained sample size following Velazco et al. (2022, `flexsdm::occfilt_select()`).
+
+```{r}
+thin_sel <- esm_select_thinning(
+  occ = crete_focal_raw,
+  env_raster = env$current[[c("temp", "prec", "aridity", "slope")]],
+  distances_m = c(0, 1000, 2000, 4000, 6000),
+  min_occ = 15L,
+  seed = 101L
+)
+
+occ_clean <- esm_clean_occurrences(
+  crete_focal_raw,
+  env_raster = env$current,
+  thin_dist_m = 2000,
+  seed = 101L
+)
+c(raw = nrow(crete_focal_raw), cleaned_2km = nrow(occ_clean$data))
+```
+
+```{r}
+#| echo: false
+#| results: asis
+tbl_thin <- thin_sel$diagnostics[, c("candidate", "dist_m", "n_occ", "mean_moran", "eligible", "selected")]
+tbl_thin$mean_moran <- round(tbl_thin$mean_moran, 3)
+cat(paste(knitr::kable(tbl_thin, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+Starting from 58 raw virtual records of *Creta_orophila*, cleaning drops two offshore points, four near-duplicates, and tightly clustered sites within 2 km, leaving 37 well-spaced occurrences across Lefka Ori and Mt. Psiloritis. Plotting both removed and retained points directly on Crete's SwissTopo relief makes the spatial effect of cleaning immediately visible:
+
+```{r}
+#| label: map-occ-clean
+#| code-fold: true
+#| code-summary: "Show raw vs cleaned occurrences map code"
+#| fig.width: 7.8
+#| fig.height: 4.2
+#| fig.cap: "Raw versus cleaned virtual Creta_orophila occurrences on 250 m SwissTopo/Imhof Crete relief: amber triangles mark offshore, duplicate, and < 2 km thinned records removed by esm_clean_occurrences(), while crimson circles mark the 37 retained calibration sites."
+#| fig-alt: "Relief map of Crete showing removed offshore, duplicate, and closely spaced occurrences as amber triangles and 37 retained calibration occurrences as crimson circles across the main mountain massifs."
+library(ggplot2)
+e_crete <- as.vector(terra::ext(env$relief))
+raw_key <- paste(
+  round(crete_focal_raw$x, 1),
+  round(crete_focal_raw$y, 1)
+)
+cln_key <- paste(
+  round(occ_clean$data$x, 1),
+  round(occ_clean$data$y, 1)
+)
+occ_rem <- crete_focal_raw[!(raw_key %in% cln_key), c("x", "y")]
+occ_rem$status <- "Removed raw records (offshore / thinned)"
+occ_ret <- occ_clean$data[, c("x", "y")]
+occ_ret$status <- "Retained cleaned occurrences (2 km, n = 37)"
+occ_all <- rbind(occ_rem, occ_ret)
+occ_all$status <- factor(
+  occ_all$status,
+  levels = c(
+    "Removed raw records (offshore / thinned)",
+    "Retained cleaned occurrences (2 km, n = 37)"
+  )
+)
+
+base_bg <- biodiv_map_continuous(
+  env$current[["temp"]],
+  relief = rel_crete,
+  boundary = crete_boundary,
+  overlay_alpha = 0,
+  legend_title = NULL,
+  frame_locked_colorbar = FALSE,
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)$plot
+
+base_bg +
+  guides(colour = "none") +
+  geom_point(
+    data = occ_all,
+    aes(x = x, y = y, fill = status, shape = status),
+    colour = "#12201E", size = 2.6, stroke = 0.45
+  ) +
+  scale_fill_manual(
+    values = c("#E69F00", "#9C1C30"),
+    name = NULL
+  ) +
+  scale_shape_manual(
+    values = c(24, 21),
+    name = NULL
+  ) +
+  coord_sf(
+    xlim = c(e_crete[1], e_crete[2]),
+    ylim = c(e_crete[3], e_crete[4]),
+    crs = st_crs(crete_boundary),
+    expand = FALSE
+  ) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(
+      family = "Palatino Linotype", size = 9.8
+    )
+  )
+```
+
+## 3. Define the accessible area (M)
+
+In the BAM framework (Soberón & Peterson, 2005; Barve et al., 2011), the accessible area **M** represents the geographic region a species could realistically reach over relevant timescales. Drawing pseudo-absences far outside **M** asks the model to separate known presences from distant environments the species never had a chance to colonise, inflating validation scores and distorting response curves.
+
+`esm_accessible_area()` offers five complementary geometric rules in `EPSG:2100` (or automatic local Lambert Azimuthal Equal-Area projection for longitude/latitude data):
+
+- **`alpha_hull`:** Metric Delaunay triangulation alpha-hull pruning edges longer than `alpha` times the mean Delaunay edge length (Burgman & Fox, 2003). Excludes unoccupied lowlands or sea bays between disjoint mountain massifs.
+- **`point_buffer`:** Union of circular dispersal radii around each occurrence.
+- **`hybrid_eoo`:** Adaptive rule computing equal-area Extent of Occurrence (EOO) using either a minimum convex polygon (`eoo_hull = "convex"`, default) or a concave metric Delaunay alpha-hull (`eoo_hull = "alpha"`), then applying a modest edge buffer for broad taxa (`>= eoo_threshold_km2`) or a wider land-clipped buffer with a minimum-cell guarantee for narrow taxa.
+- **`convex_hull_buffer`:** Minimum convex polygon plus a fixed buffer distance.
+- **`polygon`:** User-supplied biogeographic boundary (e.g., island massif or river basin).
+
+```{r}
+m_alpha <- esm_accessible_area(
+  occ_clean$data, env$current,
+  method = "alpha_hull", alpha = 1.4, buffer_m = 3000,
+  study_mask = crete_boundary
+)
+m_hybrid_alpha <- esm_accessible_area(
+  occ_clean$data, env$current,
+  method = "hybrid_eoo", eoo_hull = "alpha", alpha = 1.4,
+  eoo_threshold_km2 = 400, broad_buffer_m = 6000,
+  study_mask = crete_boundary
+)
+m_point <- esm_accessible_area(
+  occ_clean$data, env$current,
+  method = "point_buffer", buffer_m = 10000,
+  study_mask = crete_boundary
+)
+m_hybrid <- esm_accessible_area(
+  occ_clean$data, env$current,
+  method = "hybrid_eoo", eoo_hull = "convex",
+  study_mask = crete_boundary
+)
+m_convex <- esm_accessible_area(
+  occ_clean$data, env$current,
+  method = "convex_hull_buffer", buffer_m = 15000,
+  study_mask = crete_boundary
+)
+```
+
+```{r}
+#| echo: false
+#| results: asis
+tbl_m <- data.frame(
+  `Method` = c(
+    "`alpha_hull`", "`hybrid_eoo` (`eoo_hull = 'alpha'`)",
+    "`point_buffer`", "`hybrid_eoo` (`eoo_hull = 'convex'`)", "`convex_hull_buffer`"
+  ),
+  `Key parameters` = c(
+    "`alpha = 1.4, buffer_m = 3000`",
+    "`eoo_hull = 'alpha', alpha = 1.4, broad_buffer_m = 6000`",
+    "`buffer_m = 10000`",
+    "`eoo_hull = 'convex'` (adaptive broad/narrow, `EPSG:2100`)",
+    "`buffer_m = 15000`"
+  ),
+  `Area on Crete (km²)` = round(c(
+    as.numeric(st_area(m_alpha)),
+    as.numeric(st_area(m_hybrid_alpha)),
+    as.numeric(st_area(m_point)),
+    as.numeric(st_area(m_hybrid)),
+    as.numeric(st_area(m_convex))
+  ) / 1e6, 0),
+  `Ecological behaviour` = c(
+    "Hugs the two occupied mountain massifs tightly while excluding intervening lowlands.",
+    "Computes equal-area alpha-hull EOO (450 km²) before adaptive broad/narrow buffering.",
+    "Creates circular dispersal halos around known sites without bridging across valleys.",
+    "Computes equal-area convex EOO (1,244 km²) with automatic minimum-cell safety.",
+    "Spans the full convex envelope plus a 15 km dispersal margin across Crete."
+  ),
+  check.names = FALSE
+)
+cat(paste(knitr::kable(tbl_m, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+Switch between the tabs below to inspect how sharply the five accessible-area definitions reshape the calibration domain on Crete (from 1,028 km² under `alpha_hull` and 1,469 km² under `hybrid_eoo(eoo_hull = "alpha")` up to 3,975 km² under `convex_hull_buffer`):
+
+::: {.panel-tabset}
+
+### Alpha hull (1,028 km²)
+
+```{r}
+#| label: map-m-alpha
+#| code-fold: true
+#| code-summary: "Show alpha_hull map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Accessible area M for virtual Creta_orophila constructed with method = 'alpha_hull' (alpha = 1.4, 3 km buffer) over 250 m SwissTopo/Imhof Crete relief, isolating the two occupied mountain massifs."
+#| fig-alt: "Relief map of Crete showing the concave alpha-hull accessible area M split around the two occupied mountain massifs without bridging the intervening lowland."
+plot_m_panel <- function(poly_sf, label_txt, col_hex) {
+  base_mp <- biodiv_map_continuous(
+    env$current[["temp"]],
+    relief = rel_crete,
+    boundary = crete_boundary,
+    overlay_alpha = 0,
+    legend_title = NULL,
+    frame_locked_colorbar = FALSE,
+    scalebar = TRUE,
+    north_arrow = TRUE,
+    font_family = "Palatino Linotype",
+    n_threads = 2L
+  )
+  base_mp$plot +
+    guides(colour = "none") +
+    geom_sf(
+      data = poly_sf,
+      fill = scales::alpha(col_hex, 0.30),
+      colour = col_hex, linewidth = 0.90
+    ) +
+    geom_point(
+      data = occ_clean$data, aes(x = x, y = y),
+      shape = 21, fill = "#9C1C30", colour = "white",
+      size = 2.3, stroke = 0.38
+    ) +
+    coord_sf(
+      xlim = c(e_crete[1], e_crete[2]),
+      ylim = c(e_crete[3], e_crete[4]),
+      crs = st_crs(crete_boundary), expand = FALSE
+    ) +
+    annotate(
+      "label", x = 714000, y = 3951500, label = label_txt,
+      hjust = 1, vjust = 1, family = "Palatino Linotype",
+      fontface = "bold", size = 3.3,
+      fill = scales::alpha("white", 0.92),
+      colour = "#12201E", linewidth = 0.3
+    )
+}
+plot_m_panel(
+  m_alpha,
+  "alpha_hull (alpha = 1.4, +3 km) | 1,028 km²",
+  "#1D5B53"
+)
+```
+
+### Hybrid EOO: alpha hull (1,469 km²)
+
+```{r}
+#| label: map-m-hybrid-alpha
+#| code-fold: true
+#| code-summary: "Show hybrid_eoo (alpha hull) map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Accessible area M constructed with method = 'hybrid_eoo' and eoo_hull = 'alpha' (alpha = 1.4, 6 km adaptive buffer) over SwissTopo relief, keeping the two occupied mountain massifs separate while applying the adaptive EOO framework."
+#| fig-alt: "Relief map of Crete showing the hybrid EOO accessible area using an alpha hull with a 6 km buffer around the two occupied massifs."
+plot_m_panel(
+  m_hybrid_alpha,
+  "hybrid_eoo (eoo_hull = 'alpha', +6 km) | 1,469 km²",
+  "#0F766E"
+)
+```
+
+### Point buffer (2,457 km²)
+
+```{r}
+#| label: map-m-point
+#| code-fold: true
+#| code-summary: "Show point_buffer map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Accessible area M constructed with method = 'point_buffer' (10 km radius around each cleaned virtual occurrence) over SwissTopo relief."
+#| fig-alt: "Relief map of Crete showing overlapping 10 km circular buffers around the 37 cleaned Creta_orophila occurrences."
+plot_m_panel(
+  m_point,
+  "point_buffer (10 km radius) | 2,457 km²",
+  "#2B5F8A"
+)
+```
+
+### Hybrid EOO: convex hull (3,596 km²)
+
+```{r}
+#| label: map-m-hybrid
+#| code-fold: true
+#| code-summary: "Show hybrid_eoo (convex hull) map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Accessible area M constructed with method = 'hybrid_eoo' and eoo_hull = 'convex' (equal-area broad_eoo regime in EPSG:2100 with 12.5 km buffer) over SwissTopo relief."
+#| fig-alt: "Relief map of Crete showing the buffered convex hybrid EOO accessible area spanning western and central Crete."
+plot_m_panel(
+  m_hybrid,
+  "hybrid_eoo (eoo_hull = 'convex', +12.5 km) | 3,596 km²",
+  "#8C510A"
+)
+```
+
+### Convex hull + buffer (3,975 km²)
+
+```{r}
+#| label: map-m-convex
+#| code-fold: true
+#| code-summary: "Show convex_hull_buffer map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Accessible area M constructed with method = 'convex_hull_buffer' (15 km buffer around the minimum convex polygon) over SwissTopo relief."
+#| fig-alt: "Relief map of Crete showing a 15 km buffered minimum convex polygon enclosing the cleaned occurrences."
+plot_m_panel(
+  m_convex,
+  "convex_hull_buffer (15 km buffer) | 3,975 km²",
+  "#762A83"
+)
+```
+
+:::
+
+## 4. Target-group effort surface and pseudo-absence strategies
+
+Botanical collections almost always follow roads, trails, and accessible ridges. If pseudo-absences are drawn uniformly across Crete while presences concentrate near roads, a model learns *collector accessibility* instead of *ecological suitability* (Phillips et al., 2009; Barber et al., 2022). `esm_kde_bias()` builds a smooth 2D Gaussian survey-effort surface from multi-species target-group records (`crete_target_group`, 450 virtual botanical survey points). We use `method = "grid_fast"` (a separable 1D + 1D Gaussian convolution that scales with raster cells regardless of point count; `method = "exact"` evaluates every pairwise distance when an exact kernel sum is preferred).
+
+`esm_sample_pseudoabs()` provides 13 pseudo-absence strategies inside **M**:
+
+- **Uniform & effort-weighted:** `random` (Barbet-Massin et al., 2012) and `target_group` (Phillips et al., 2009).
+- **Geographic exclusion & clustering:** `geo_buffer`, `disk_annulus` (`biomod2`-style distance ring), and `geo_excl_kmeans` (geographic buffer exclusion + environmental k-means stratification, adapted from Velazco et al., 2022, `flexsdm`, omitting environmental exclusion).
+- **Environmental exclusion & stratification:** `env_sre`, `env_geo_buffer`, `env_kmeans`, `sre_env_kmeans`, `geo_sre_joint_kmeans` (following Senay et al., 2013 and Velazco et al., 2022, `flexsdm`), `geo_mahal_kmeans` (empirical 90th-percentile Mahalanobis exclusion + environmental k-means, adapted from Iturbide et al., 2015), `sre_env_grid` (adapted from Da Re et al., 2023), and `env_grid_balanced` (adapted from Varela et al., 2014).
+
+::: {.callout-warning}
+## Avoid environmental-exclusion pseudo-absences for presence-background discrimination
+Methods that strip candidate cells inside the species' climate envelope (`env_sre`, `sre_env_kmeans`, `geo_sre_joint_kmeans`) artificially widen separation between presences and background points. While cross-validation `AUC` and `TSS` can appear higher, those gains reflect artificial contrast instead of biological accuracy and break presence-background assumptions in `maxnet`, `ppm`, and bias-matched null tests (Leroy et al., 2018; Sillero & Barbosa, 2021). Prefer `target_group` when multi-species survey records exist, or `random` / `geo_excl_kmeans` inside a well-chosen **M** when they do not.
+:::
+
+```{r}
+effort_kde <- esm_kde_bias(
+  bg_coords = crete_target_group[, c("x", "y")],
+  env_raster = env$current,
+  bandwidth_m = 8000,
+  method = "grid_fast",
+  n_threads = 2L
+)
+```
+
+Using that effort surface alongside `m_hybrid`, we compare four pseudo-absence designs (`random`, `target_group`, `geo_excl_kmeans`, and `sre_env_kmeans`):
+
+```{r}
+pa_random <- esm_sample_pseudoabs(
+  occ_clean$data, env$current,
+  accessible_area = m_hybrid,
+  method = "random",
+  pa_ratio = 5, n_replicates = 2L, seed = 201L
+)
+
+pa_tg <- esm_sample_pseudoabs(
+  occ_clean$data, env$current,
+  accessible_area = m_hybrid,
+  method = "target_group",
+  target_weights = effort_kde,
+  pa_ratio = 5, n_replicates = 2L, seed = 202L
+)
+
+pa_geo_km <- esm_sample_pseudoabs(
+  occ_clean$data, env$current,
+  accessible_area = m_hybrid,
+  method = "geo_excl_kmeans",
+  min_dist_m = 8000,
+  pa_ratio = 5, n_replicates = 2L, seed = 203L
+)
+
+# Demonstrate SRE exclusion on temp and UNEP P/PET aridity
+pa_sre_km <- esm_sample_pseudoabs(
+  occ_clean$data, env$current[[c("temp", "aridity")]],
+  accessible_area = m_hybrid,
+  method = "sre_env_kmeans",
+  sre_quantiles = c(0, 1),
+  pa_ratio = 5, n_replicates = 2L, seed = 204L
+)
+```
+
+```{r}
+#| echo: false
+#| results: asis
+tbl_pa <- data.frame(
+  `Slot / Call` = c("`pa_tg$y`", "`pa_tg$coords`", "`pa_tg$env_data`", "`pa_tg$pa_table`", "`pa_tg$n_replicates`"),
+  `Type & size` = c(
+    sprintf("integer vector (%d rows)", length(pa_tg$y)),
+    sprintf("data.frame (%d x %d)", nrow(pa_tg$coords), ncol(pa_tg$coords)),
+    sprintf("data.frame (%d x %d)", nrow(pa_tg$env_data), ncol(pa_tg$env_data)),
+    sprintf("logical matrix (%d x %d)", nrow(pa_tg$pa_table), ncol(pa_tg$pa_table)),
+    sprintf("integer (%d replicates, %d PA/rep)", pa_tg$n_replicates, pa_tg$n_pa_per_rep)
+  ),
+  `Description` = c(
+    "Deduplicated binary vector: 1 for presences, 0 for unique background cells across replicates.",
+    "Projected `x`, `y`, and raster cell IDs for every calibration row.",
+    "Extracted predictor table aligned row-for-row with `$y` and `$coords`.",
+    "Logical mask tracking which pseudo-absences belong to `PA1`, `PA2`, etc.",
+    "Number of independent background draws averaged during fitting."
+  ),
+  check.names = FALSE
+)
+cat(paste(knitr::kable(tbl_pa, format = "pipe"), collapse = "\n"), "\n")
+```
+
+Here are actual extracted rows inside `pa_tg` (first three presences `y = 1` followed by three background rows `y = 0`):
+
+```{r}
+#| echo: false
+#| results: asis
+idx_preview <- c(head(which(pa_tg$y == 1L), 3L), head(which(pa_tg$y == 0L), 3L))
+pa_prev <- cbind(
+  y = pa_tg$y[idx_preview],
+  round(pa_tg$coords[idx_preview, c("x", "y")], 0),
+  round(pa_tg$env_data[idx_preview, c("temp", "prec", "aridity", "slope", "soil_ph")], 2)
+)
+cat(paste(knitr::kable(pa_prev, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+Compare how four contrasting pseudo-absence strategies distribute background points inside `m_hybrid` across Crete over 250 m SwissTopo/Imhof relief (using identical navy pseudo-absence symbols and crimson presences across all four tabs so spatial shifts are immediately comparable):
+
+::: {.panel-tabset}
+
+### Target-group KDE (`target_group`)
+
+```{r}
+#| label: map-pa-tg
+#| code-fold: true
+#| code-summary: "Show target_group PA map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Target-group pseudo-absences (navy circles) weighted by the 2D Gaussian survey-effort KDE surface (8 km bandwidth) alongside virtual Creta_orophila presences (crimson circles) on 250 m SwissTopo/Imhof Crete relief."
+#| fig-alt: "Relief map of Crete showing target-group KDE-weighted pseudo-absences in navy and presences in crimson inside the accessible area M."
+plot_pa_panel <- function(ds_obj, tag_txt) {
+  pa_pts <- ds_obj$coords[ds_obj$y == 0L & ds_obj$pa_table[, 1L], ]
+  pr_pts <- ds_obj$coords[ds_obj$y == 1L, ]
+  mp <- biodiv_map_continuous(
+    env$current[["temp"]],
+    relief = rel_crete,
+    boundary = crete_boundary,
+    overlay_alpha = 0,
+    legend_title = NULL,
+    frame_locked_colorbar = FALSE,
+    scalebar = TRUE,
+    north_arrow = TRUE,
+    font_family = "Palatino Linotype",
+    n_threads = 2L
+  )
+  mp$plot +
+    guides(colour = "none") +
+    geom_sf(
+      data = m_hybrid, fill = NA,
+      colour = "#12201E", linewidth = 0.72, linetype = "dashed"
+    ) +
+    geom_point(
+      data = pa_pts, aes(x = x, y = y),
+      shape = 21, fill = "#1B3B6F", colour = "white",
+      size = 2.1, stroke = 0.35, alpha = 0.92
+    ) +
+    geom_point(
+      data = pr_pts, aes(x = x, y = y),
+      shape = 21, fill = "#9C1C30", colour = "white",
+      size = 2.6, stroke = 0.40
+    ) +
+    coord_sf(
+      xlim = c(e_crete[1], e_crete[2]),
+      ylim = c(e_crete[3], e_crete[4]),
+      crs = st_crs(crete_boundary), expand = FALSE
+    ) +
+    annotate(
+      "label", x = 714000, y = 3951500, label = tag_txt,
+      hjust = 1, vjust = 1, family = "Palatino Linotype",
+      fontface = "bold", size = 3.3,
+      fill = scales::alpha("white", 0.92),
+      colour = "#12201E", linewidth = 0.3
+    )
+}
+plot_pa_panel(pa_tg, "target_group (8 km KDE survey effort)")
+```
+
+### Random inside M (`random`)
+
+```{r}
+#| label: map-pa-random
+#| code-fold: true
+#| code-summary: "Show random PA map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Uniform random pseudo-absences drawn without replacement inside hybrid_eoo M over 250 m SwissTopo/Imhof Crete relief (points scatter across both valleys and mountain slopes)."
+#| fig-alt: "Relief map of Crete showing uniformly scattered random pseudo-absences in navy and presences in crimson inside M."
+plot_pa_panel(pa_random, "random inside M (uniform scatter)")
+```
+
+### Geographic exclusion + k-means (`geo_excl_kmeans`)
+
+```{r}
+#| label: map-pa-geokm
+#| code-fold: true
+#| code-summary: "Show geo_excl_kmeans PA map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Pseudo-absences drawn via geo_excl_kmeans (8 km geographic exclusion moat around presences followed by environmental k-means stratification, adapted from Velazco et al., 2022 without environmental exclusion) on SwissTopo Crete relief."
+#| fig-alt: "Relief map of Crete showing geo_excl_kmeans pseudo-absences cleared outside an 8 km buffer around presences and stratified across environmental space."
+plot_pa_panel(
+  pa_geo_km,
+  "geo_excl_kmeans (8 km exclusion moat + k-means)"
+)
+```
+
+### SRE exclusion + k-means (`sre_env_kmeans`)
+
+```{r}
+#| label: map-pa-srekm
+#| code-fold: true
+#| code-summary: "Show sre_env_kmeans PA map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Pseudo-absences drawn via sre_env_kmeans on temperature and aridity (full 0-100% climate envelope excluded, clearing the mountain slopes around presences and pushing PAs into warm lowlands)."
+#| fig-alt: "Relief map of Crete showing sre_env_kmeans pseudo-absences excluded from the occupied temperature-aridity envelope and concentrated in warmer lowlands."
+plot_pa_panel(
+  pa_sre_km,
+  "sre_env_kmeans (temp + aridity envelope excluded)"
+)
+```
+
+:::
+
+## 5. Infer target-group absences from a multi-species flora
+
+When a multi-species survey table (`crete_occurrences`, 12 virtual taxa across 366 records) is available, cells where botanists recorded *other* species at least 2 km away from *Creta_orophila* provide **inferred target-group absences** via `esm_infer_target_absences()`. They are not confirmed absences, because an observer could still overlook a small plant, but they verify that field effort actually reached those cells.
+
+```{r}
+inferred_abs <- esm_infer_target_absences(
+  occ = crete_occurrences,
+  env_raster = env$current,
+  species = "species", lon = "x", lat = "y",
+  focal_species = "Creta_orophila",
+  accessible_area = m_hybrid,
+  min_dist_m = 2000,
+  min_other_species = 1L,
+  seed = 205L
+)
+nrow(inferred_abs$absences)
+```
+
+## 6. Post-hoc habitat and elevation masking (indicative projected AOH)
+
+Climatic suitability models intentionally leave out local anthropogenic disturbance or strict elevation limits. `esm_mask_habitat()` trims a projected suitability raster using strictly aligned land-cover/distance masks and elevation bounds, reporting exact pre-mask, post-mask, and removed areas in km².
+
+Here we fit a compact baseline ESM on `pa_tg`, project across Crete, convert `dist_road` from kilometres into metres (`road_dist_m`), and remove cells within 4.5 km of major roads (`distance_m = 4500`) or outside the species' core mountain belt (`elevation_range = c(1150, 2200)` m).
+
+::: {.callout-warning}
+## Indicative projected AOH is not IUCN Criterion B AOO
+A habitat-masked SDM projection represents an **indicative projected Area of Habitat (AOH; Brooks et al., 2019)**, never an official IUCN Red List Criterion B Area of Occupancy (AOO on a 2 x 2 km grid of confirmed occupied cells).
+:::
+
+```{r}
+vars_mask <- c("temp", "aridity", "slope", "soil_ph")
+folds_mask <- esm_make_folds(
+  pa_tg, method = "spatial_block", k = 4L, seed = 206L
+)
+fit_mask <- esm_fit(
+  pa_tg, vars = vars_mask, folds = folds_mask,
+  algorithm = "rf", num_trees = 120L, cv_num_trees = 60L,
+  n_threads = 2L, seed = 207L
+)
+proj_mask <- esm_project(
+  fit_mask,
+  scenarios = list(Current = env$current[[vars_mask]]),
+  n_threads = 2L
+)
+```
+
+Next, unpack the baseline suitability raster, align the 1 km DEM and road-distance layer in metres, and apply `esm_mask_habitat()`:
+
+```{r}
+suit_base <- terra::rast(env$current[[1]])
+terra::values(suit_base) <- NA_real_
+vc_mask <- proj_mask$grid_meta$valid_cells
+suit_base[vc_mask] <- proj_mask$suitability[, "Current"]
+names(suit_base) <- "suitability"
+
+elev_1km <- terra::resample(env$relief, suit_base, method = "bilinear")
+road_dist_m <- env$current[["dist_road"]] * 1000
+terra::units(road_dist_m) <- "m"
+
+hab_masked <- esm_mask_habitat(
+  x = suit_base,
+  exclude_mask = road_dist_m,
+  mask_type = "distance_le_m",
+  distance_m = 4500,
+  dem = elev_1km,
+  elevation_range = c(1150, 2200),
+  threshold = 0.50,
+  mask_value = NA_real_
+)
+```
+
+```{r}
+#| echo: false
+#| results: asis
+s_h <- hab_masked$summary
+tbl_hab <- data.frame(
+  `Metric` = c("Pre-mask suitable area (km²)", "Post-mask AOH area (km²)", "Removed area (km²)", "Habitat retained (%)", "Habitat class"),
+  `Value` = c(
+    sprintf("%.0f", s_h$pre_km2),
+    sprintf("%.0f", s_h$post_km2),
+    sprintf("%.0f", s_h$removed_km2),
+    sprintf("%.1f%%", s_h$pct_retained),
+    paste0("`", s_h$habitat_type, "`")
+  ),
+  check.names = FALSE
+)
+cat(paste(knitr::kable(tbl_hab, format = "pipe"), collapse = "\n"), "\n")
+```
+
+```{r}
+#| label: map-habitat-mask
+#| code-fold: true
+#| code-summary: "Show before/after habitat masking map code"
+#| fig.width: 7.8
+#| fig.height: 7.9
+#| fig.cap: "Projected suitability for virtual Creta_orophila across Crete (a) before masking and (b) after esm_mask_habitat() removes cells within 4.5 km of major roads and outside 1,150 to 2,200 m elevation, visibly retaining core mountain habitat across Lefka Ori, Mt. Psiloritis, and Mt. Dikti."
+#| fig-alt: "Two-panel Crete relief map comparing unmasked projected suitability in panel a with post-hoc elevation and road-distance masked habitat in panel b."
+library(patchwork)
+
+pal_suit <- grDevices::colorRampPalette(
+  c(
+    "#224B5E", "#4A7D82", "#94B594", "#EDC775",
+    "#E09351", "#DF7E66", "#B75347", "#6D2F20"
+  ),
+  space = "Lab"
+)(100L)
+
+p_before <- biodiv_map_continuous(
+  suit_base,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = pal_suit,
+  limits = c(0, 1),
+  breaks = seq(0, 1, by = 0.2),
+  overlay_alpha = 0.66,
+  legend_title = "Suitability before masking (0 to 1)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)$plot +
+  annotate(
+    "label", x = 714000, y = 3951500,
+    label = "(a) Before esm_mask_habitat()",
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+lbl_after <- sprintf(
+  "(b) After esm_mask_habitat() (%.1f%% retained)",
+  hab_masked$summary$pct_retained
+)
+
+p_after <- biodiv_map_continuous(
+  hab_masked$raster,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = pal_suit,
+  limits = c(0, 1),
+  breaks = seq(0, 1, by = 0.2),
+  overlay_alpha = 0.66,
+  legend_title = "Indicative AOH (1,150-2,200 m, > 4.5 km from roads)",
+  scalebar = FALSE,
+  north_arrow = FALSE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)$plot +
+  annotate(
+    "label", x = 714000, y = 3951500, label = lbl_after,
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+p_before / p_after
+```
+
+## References
+
+- Barber, R. A., Ball, S. G., Morris, R. K. A., & Gilbert, F. (2022). Target-group backgrounds prove effective at correcting sampling bias in Maxent models. *Diversity and Distributions*, 28(1), 128-141. https://doi.org/10.1111/ddi.13442
+- Barbet-Massin, M., Jiguet, F., Albert, C. H., & Thuiller, W. (2012). Selecting pseudo-absences for species distribution models: how, where and how many? *Methods in Ecology and Evolution*, 3(2), 327-338. https://doi.org/10.1111/j.2041-210X.2011.00172.x
+- Barve, N., Barve, V., Jiménez-Valverde, A., Lira-Noriega, A., Maher, S. P., Peterson, A. T., Soberón, J., & Villalobos, F. (2011). The crucial role of the accessible area in ecological niche modeling and species distribution modeling. *Ecological Modelling*, 222(11), 1810-1819. https://doi.org/10.1016/j.ecolmodel.2011.02.011
+- Brooks, T. M., Pimm, S. L., Akçakaya, H. R., Buchanan, G. M., Butchart, S. H. M., Foden, W., Hilton-Taylor, C., Hoffmann, M., Jenkins, C. N., Joppa, L., Li, B. V., Menon, V., Ocampo-Peñuela, N., & Rondinini, C. (2019). Measuring terrestrial Area of Habitat (AOH) and its utility for the IUCN Red List. *Trends in Ecology & Evolution*, 34(11), 977-986. https://doi.org/10.1016/j.tree.2019.06.009
+- Burgman, M. A., & Fox, J. C. (2003). Bias in species range estimates from minimum convex polygons: implications for conservation and options for improved planning. *Animal Conservation*, 6(1), 19-28. https://doi.org/10.1017/S1367943003003044
+- Da Re, D., Tordoni, E., Lenoir, J., Lembrechts, J. J., Vanwambeke, S. O., Rocchini, D., & Bazzichetto, M. (2023). USE it: Uniformly sampling pseudo-absences within the environmental space for applications in habitat suitability models. *Methods in Ecology and Evolution*, 14(11), 2873-2887. https://doi.org/10.1111/2041-210X.14209
+- Iturbide, M., Bedia, J., Herrera, S., del Hierro, O., Pinto, M., & Gutiérrez, J. M. (2015). A framework for species distribution modelling with improved pseudo-absence generation. *Ecological Modelling*, 312, 166-174. https://doi.org/10.1016/j.ecolmodel.2015.05.018
+- Leroy, B., Delsol, R., Hugueny, B., Meynard, C. N., Barhoumi, C., Barbet-Massin, M., & Bellard, C. (2018). Without quality presence-absence data, discrimination metrics such as TSS can be misleading measures of model performance. *Journal of Biogeography*, 45(9), 1994-2002. https://doi.org/10.1111/jbi.13402
+- Phillips, S. J., Dudík, M., Elith, J., Graham, C. H., Lehmann, A., Leathwick, J., & Ferrier, S. (2009). Sample selection bias and presence-only distribution models: implications for background and pseudo-absence data. *Ecological Applications*, 19(1), 181-197. https://doi.org/10.1890/07-2153.1
+- Senay, S. D., Worner, S. P., & Ikeda, T. (2013). Novel three-step pseudo-absence selection technique for improved species distribution modelling. *PLoS ONE*, 8(8), e71218. https://doi.org/10.1371/journal.pone.0071218
+- Sillero, N., & Barbosa, A. M. (2021). Common mistakes in ecological niche models. *International Journal of Geographical Information Science*, 35(2), 213-226. https://doi.org/10.1080/13658816.2020.1798968
+- Soberón, J., & Peterson, A. T. (2005). Interpretation of models of fundamental ecological niches and species' distributional areas. *Biodiversity Informatics*, 2, 1-10. https://doi.org/10.17161/bi.v2i0.4
+- Varela, S., Anderson, R. P., García-Valdés, R., & Fernández-González, F. (2014). Environmental filters reduce the effects of sampling bias and improve predictions of ecological niche models. *Ecography*, 37(11), 1084-1091. https://doi.org/10.1111/j.1600-0587.2013.00441.x
+- Velazco, S. J. E., Rose, M. B., de Andrade, A. F. A., Minoli, I., & Franklin, J. (2022). flexsdm: An R package for supporting a comprehensive and flexible species distribution modelling workflow. *Methods in Ecology and Evolution*, 13(8), 1661-1669. https://doi.org/10.1111/2041-210X.13874

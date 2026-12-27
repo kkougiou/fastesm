@@ -1,0 +1,811 @@
+---
+title: "3. Multi-scenario projection, extrapolation, and range cubes"
+format: html
+---
+
+::: {.callout-note}
+## Virtual Crete Flora teaching dataset
+All species records (`Creta_orophila`, `Creta_sitiae`, `Creta_messarae`) and future climate projections in this guide belong to the **virtual (simulated)** Crete Virtual Flora built on 250 m Crete topography (`EPSG:2100`, Greek Grid). They are not real Cretan endemic plants.
+
+**Crete elevation data**
+
+produced using Copernicus WorldDEM™-90 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved.
+
+The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM™-90.
+
+GPL-3 covers the package code. The Copernicus licence governs the elevation data and their derivatives. If you grant others the right to distribute the original or modified data or communicate them to the public, you must bind them to Article 6(a)–(d), including the applicable source and liability notices and the prohibition on implying official endorsement.
+:::
+
+Projecting a fitted Ensemble of Small Models (ESM) into future climates raises three practical questions: (1) where do learners and climate models agree or diverge, (2) which future grid cells fall outside the environmental conditions sampled during calibration, and (3) how can hundreds of species-by-scenario binary range maps be stored without exhausting disk space? This guide demonstrates chunked multi-scenario projection, spatial uncertainty, four extrapolation diagnostics (`Shape`, `AOA`, `MESS`, `ExDet`), three-state novelty truncation, model-free niche exposure, and 64-bit bit-packed `esm_cube` archives.
+
+## 1. Fit a consensus ESM and project across Crete climate scenarios
+
+We load the aligned baseline and four future climate scenarios via `esmverse::crete_load_env(include_relief = TRUE)`, fit a three-learner probability-scale consensus (`rf`, `firth_glm`, `gam`) for virtual *Creta_orophila*, and stream predictions across baseline plus all four future scenarios in one `esm_project()` call.
+
+```{r}
+library(fastesm)
+library(esmverse)
+library(fastrelief)
+library(terra)
+library(sf)
+
+env <- crete_load_env(include_relief = TRUE)
+data("crete_focal_raw", package = "esmverse")
+data("crete_target_group", package = "esmverse")
+data("crete_occurrences", package = "esmverse")
+data("crete_boundary", package = "esmverse")
+
+occ_clean <- esm_clean_occurrences(
+  crete_focal_raw, env$current,
+  thin_dist_m = 2000, seed = 101L
+)
+m_hybrid <- esm_accessible_area(
+  occ_clean$data, env$current,
+  method = "hybrid_eoo", study_mask = crete_boundary
+)
+effort_kde <- esm_kde_bias(
+  crete_target_group[, c("x", "y")], env$current,
+  bandwidth_m = 12000, method = "grid_fast", n_threads = 2L
+)
+pa_data <- esm_sample_pseudoabs(
+  occ_clean$data, env$current,
+  accessible_area = m_hybrid,
+  method = "target_group",
+  target_weights = effort_kde,
+  pa_ratio = 5, n_replicates = 2L, seed = 202L
+)
+```
+
+Fit the three-learner probability-scale consensus (`rf`, `firth_glm`, `gam`) on shared spatial blocks and evaluate pooled out-of-fold accuracy:
+
+```{r}
+vars_sel <- c("temp", "aridity", "slope", "soil_ph")
+folds_sb <- esm_make_folds(
+  pa_data, method = "spatial_block", k = 4L, seed = 401L
+)
+multi_fit <- esm_fit_multi(
+  pa_data,
+  algorithms = c("rf", "firth_glm", "gam"),
+  vars = vars_sel,
+  folds = folds_sb,
+  num_trees = 140L, cv_num_trees = 70L,
+  n_threads = 2L, seed = 402L
+)
+consensus <- esm_ensemble(
+  multi_fit, method = "weighted_mean", weighting = "somers_d"
+)
+eval_ens <- esm_evaluate(consensus, sfbi_method = "kde")
+```
+
+Stream consensus projections across baseline and all four future scenarios in one call, then unpack baseline and `gcm2_ssp585` rasters:
+
+```{r}
+scen_list <- c(
+  list(Current = env$current[[vars_sel]]),
+  lapply(env$scenarios, function(r) r[[vars_sel]])
+)
+
+proj_all <- esm_project(
+  consensus,
+  scenarios = scen_list,
+  eval = eval_ens,
+  baseline = "Current",
+  n_threads = 2L
+)
+
+valid_cells <- proj_all$grid_meta$valid_cells
+suit_current <- terra::rast(env$current[[1]])
+terra::values(suit_current) <- NA_real_
+suit_current[valid_cells] <- proj_all$suitability[, "Current"]
+
+suit_ssp585 <- terra::rast(env$current[[1]])
+terra::values(suit_ssp585) <- NA_real_
+suit_ssp585[valid_cells] <- proj_all$suitability[, "gcm2_ssp585"]
+```
+
+```{r}
+#| echo: false
+#| results: asis
+tbl_proj <- data.frame(
+  `Slot / Call` = c(
+    "`proj_all$suitability`", "`proj_all$shape`", "`proj_all$src_summary`",
+    "`proj_all$grid_meta`", "`proj_all$regimes`"
+  ),
+  `Type & size` = c(
+    sprintf("numeric matrix (%d cells x %d scenarios)", nrow(proj_all$suitability), ncol(proj_all$suitability)),
+    sprintf("numeric matrix (%d cells x %d scenarios)", nrow(proj_all$shape), ncol(proj_all$shape)),
+    sprintf("data.frame (%d scenario-regime rows)", nrow(proj_all$src_summary)),
+    sprintf("list (%d x %d grid, %d valid cells)", proj_all$grid_meta$nrow, proj_all$grid_meta$ncol, length(valid_cells)),
+    sprintf("named list (%d threshold/novelty regimes)", length(proj_all$regimes))
+  ),
+  `Description` = c(
+    "Continuous [0, 1] consensus suitability for every valid Crete cell across all five scenarios.",
+    "Cell-aligned Euclidean Shape extrapolation distance computed during projection.",
+    "Streaming range-size change summary comparing each future scenario against Current.",
+    "Exact CRS, extent, and valid-cell index enabling instant raster reconstruction and cube merging.",
+    "Threshold and extrapolation rules governing binary habitat maps."
+  ),
+  check.names = FALSE
+)
+cat(paste(knitr::kable(tbl_proj, format = "pipe"), collapse = "\n"), "\n")
+```
+
+Inspecting five high-suitability mountain cells directly inside `proj_all$suitability` shows how projected consensus suitability shifts across the four future scenarios:
+
+```{r}
+#| echo: false
+#| results: asis
+top_rows <- order(proj_all$suitability[, "Current"], decreasing = TRUE)[seq(1L, 100L, by = 22L)]
+suit_prev <- data.frame(
+  cell_id = valid_cells[top_rows],
+  round(proj_all$suitability[top_rows, , drop = FALSE], 3),
+  check.names = FALSE
+)
+cat(paste(knitr::kable(suit_prev, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+```{r}
+#| label: map-suit-cur-fut
+#| code-fold: true
+#| code-summary: "Show Current vs GCM2 SSP585 suitability map code"
+#| fig.width: 7.8
+#| fig.height: 7.9
+#| fig.cap: "Projected consensus suitability for virtual Creta_orophila across Crete under (a) Current climate and (b) high-emissions GCM2 SSP585, showing upslope contraction toward the highest summits of Lefka Ori, Mt. Psiloritis, and Mt. Dikti."
+#| fig-alt: "Two-panel Crete relief map comparing current consensus suitability in panel a with upslope contraction under GCM2 SSP585 in panel b."
+library(ggplot2)
+library(patchwork)
+
+rel_crete <- biodiv_relief(
+  env$relief,
+  relief_style = "hypso_swiss",
+  sea_style = "coastal",
+  z_factor = 3.2,
+  shade_k = c(0.24, 0.92),
+  local_relief_radius_m = 3000,
+  n_threads = 2L
+)
+suit_pal <- grDevices::colorRampPalette(
+  c(
+    "#224B5E", "#4A7D82", "#94B594", "#EDC775",
+    "#E09351", "#DF7E66", "#B75347", "#6D2F20"
+  ),
+  space = "Lab"
+)(100L)
+
+p_cur <- biodiv_map_continuous(
+  suit_current,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = suit_pal,
+  limits = c(0, 1),
+  breaks = seq(0, 1, by = 0.2),
+  overlay_alpha = 0.66,
+  legend_title = "Current consensus suitability (0 to 1)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)$plot +
+  annotate(
+    "label", x = 714000, y = 3951500,
+    label = "(a) Current climate",
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+p_fut <- biodiv_map_continuous(
+  suit_ssp585,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = suit_pal,
+  limits = c(0, 1),
+  breaks = seq(0, 1, by = 0.2),
+  overlay_alpha = 0.66,
+  legend_title = "GCM2 SSP585 consensus suitability (0 to 1)",
+  scalebar = FALSE,
+  north_arrow = FALSE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)$plot +
+  annotate(
+    "label", x = 714000, y = 3951500,
+    label = "(b) Future GCM2 SSP585",
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+p_cur / p_fut
+```
+
+## 2. Spatial uncertainty across learners
+
+Mean suitability hides where learners disagree. `esm_uncertainty_map(..., method = "algorithm_sd")` maps the cell-by-cell standard deviation across `rf`, `firth_glm`, and `gam` directly as aligned `SpatRaster` layers.
+
+```{r}
+unc_out <- esm_uncertainty_map(
+  consensus,
+  scenarios = scen_list[c("Current", "gcm2_ssp585")],
+  method = "algorithm_sd",
+  stat = "sd",
+  n_threads = 2L
+)
+```
+
+```{r}
+#| echo: false
+#| results: asis
+tbl_unc <- unc_out$summary
+for (cn in names(tbl_unc)) {
+  if (is.numeric(tbl_unc[[cn]])) tbl_unc[[cn]] <- round(tbl_unc[[cn]], 3)
+}
+cat(paste(knitr::kable(tbl_unc, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+## 3. Extrapolation novelty: Shape, AOA, MESS, ExDet, and three-state truncation
+
+Predicting into climates outside the calibration data invites hidden extrapolation error. `fastesm` computes four complementary, published novelty diagnostics directly on plain matrices or `SpatRaster` inputs:
+
+- **`esm_calc_shape()`:** Mahalanobis or Euclidean Shape distance scaled to the calibration core (Velazco et al., 2024, `flexsdm::extra_eval()`).
+- **`esm_aoa()`:** Cross-validation-aware Dissimilarity Index (`DI`), binary Area of Applicability (`AOA`), and Local Point Density (`LPD`) matching Meyer & Pebesma (2021, `CAST::aoa()`) and Schumacher et al. (2025, `LPD`).
+- **`esm_calc_mess()`:** Multivariate Environmental Similarity Surface where negative values mark out-of-range predictors (Elith et al., 2010).
+- **`esm_calc_exdet()`:** Extrapolation Detection separating Type 1 univariate novelty (`NT1 < 0`) from Type 2 novel variable combinations (`NT2 > 1`; Mesgaran et al., 2014).
+
+```{r}
+cal_mat <- as.matrix(pa_data$env_data[, vars_sel, drop = FALSE])
+val_cur <- terra::values(scen_list$Current, mat = TRUE)
+val_585 <- terra::values(scen_list$gcm2_ssp585, mat = TRUE)
+proj_mat_cur <- as.matrix(val_cur[valid_cells, vars_sel, drop = FALSE])
+proj_mat_585 <- as.matrix(val_585[valid_cells, vars_sel, drop = FALSE])
+
+shape_cur <- esm_calc_shape(
+  cal_mat, proj_mat_cur, metric = "mahalanobis", n_threads = 2L
+)
+shape_mahal <- esm_calc_shape(
+  cal_mat, proj_mat_585, metric = "mahalanobis", n_threads = 2L
+)
+aoa_585 <- esm_aoa(
+  train = pa_data,
+  newdata = scen_list$gcm2_ssp585,
+  folds = folds_sb,
+  vars = vars_sel,
+  replicate = 1L,
+  compute_lpd = TRUE,
+  n_threads = 2L
+)
+mess_585 <- esm_calc_mess(cal_mat, proj_mat_585, n_threads = 2L)
+exdet_585 <- esm_calc_exdet(cal_mat, proj_mat_585, n_threads = 2L)
+```
+
+Place the novelty vectors onto Crete's 1 km grid and apply three-state truncation (`0 = unsuitable`, `1 = suitable`, `2 = novel climate`):
+
+```{r}
+r_tmpl <- terra::rast(env$current[[1]])
+terra::values(r_tmpl) <- NA_real_
+r_shape_cur <- r_tmpl; r_shape_cur[valid_cells] <- shape_cur
+r_shape <- r_tmpl; r_shape[valid_cells] <- shape_mahal
+r_mess  <- r_tmpl; r_mess[valid_cells]  <- mess_585$mess
+r_exdet <- r_tmpl; r_exdet[valid_cells] <- exdet_585$exdet
+
+trunc_3state <- esm_truncate_extrapolation(
+  suit = suit_ssp585,
+  novelty = r_shape,
+  threshold = 50,
+  direction = "above",
+  baseline_suit = suit_current,
+  baseline_novelty = r_shape_cur,
+  bin_threshold = eval_ens$metrics$Threshold,
+  return_three_state = TRUE
+)
+```
+
+::: {.callout-tip}
+## Why three-state novelty truncation beats silent zeroing
+Setting every novel-climate cell to zero mixes two completely different outcomes: *confident climate-driven habitat loss* versus *uncertain extrapolation beyond calibration data*. Calling `esm_truncate_extrapolation(..., return_three_state = TRUE)` keeps them distinct (`0 = unsuitable`, `1 = suitable inside domain`, `2 = novel climate / uncertain`), preventing extrapolation zones from being misreported as confirmed range loss.
+:::
+
+Switch tabs below to inspect all four extrapolation diagnostics on Crete under `gcm2_ssp585`:
+
+::: {.panel-tabset}
+
+### Mahalanobis Shape
+
+```{r}
+#| label: map-nov-shape
+#| code-fold: true
+#| code-summary: "Show Mahalanobis Shape map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Mahalanobis Shape extrapolation distance (Velazco et al., 2024) across Crete under GCM2 SSP585 over 250 m SwissTopo/Imhof relief; values above 50 highlight lowland and coastal warming outside the calibration envelope."
+#| fig-alt: "Relief map of Crete showing Mahalanobis Shape extrapolation distances under GCM2 SSP585 with highest novelty along coastal lowlands."
+shape_cap <- terra::clamp(r_shape, lower = 0, upper = 100)
+biodiv_map_continuous(
+  shape_cap,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = suit_pal,
+  limits = c(0, 100),
+  breaks = seq(0, 100, by = 25),
+  overlay_alpha = 0.66,
+  legend_title = "Mahalanobis Shape distance (capped at 100)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)
+```
+
+### Area of Applicability (DI)
+
+```{r}
+#| label: map-nov-aoa
+#| code-fold: true
+#| code-summary: "Show AOA Dissimilarity Index map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Cross-validation-aware Dissimilarity Index (DI) from esm_aoa() under GCM2 SSP585 (Meyer & Pebesma, 2021) draped over 250 m SwissTopo/Imhof relief."
+#| fig-alt: "Relief map of Crete showing cross-validation Dissimilarity Index from esm_aoa() under GCM2 SSP585."
+di_cap <- terra::clamp(aoa_585$DI, lower = 0, upper = 1.5)
+biodiv_map_continuous(
+  di_cap,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = biodiv_palette("batlow", 100L),
+  limits = c(0, 1.5),
+  breaks = seq(0, 1.5, by = 0.3),
+  overlay_alpha = 0.66,
+  legend_title = "AOA Dissimilarity Index (DI, capped at 1.5)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)
+```
+
+### MESS similarity
+
+```{r}
+#| label: map-nov-mess
+#| code-fold: true
+#| code-summary: "Show MESS map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Multivariate Environmental Similarity Surface (MESS; Elith et al., 2010) under GCM2 SSP585 draped over 250 m SwissTopo/Imhof relief; negative values (warm tones) indicate univariate extrapolation beyond calibration ranges."
+#| fig-alt: "Relief map of Crete showing Multivariate Environmental Similarity Surface values under GCM2 SSP585 highlighting negative univariate extrapolation zones."
+mess_cap <- terra::clamp(r_mess, lower = -50, upper = 50)
+mess_pal <- c("#9E1B32", "#E07A5F", "#DDD9CE", "#5A9AC6", "#2166AC")
+biodiv_map_continuous(
+  mess_cap,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = mess_pal,
+  limits = c(-50, 50),
+  breaks = seq(-50, 50, by = 25),
+  overlay_alpha = 0.66,
+  legend_title = "MESS similarity (< 0 = univariate extrapolation)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)
+```
+
+### ExDet novelty
+
+```{r}
+#| label: map-nov-exdet
+#| code-fold: true
+#| code-summary: "Show ExDet map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "ExDet novelty index (Mesgaran et al., 2014) under GCM2 SSP585 draped over 250 m SwissTopo/Imhof relief: values below 0 mark Type 1 univariate novelty and values above 1 mark Type 2 combinatorial novelty."
+#| fig-alt: "Relief map of Crete showing ExDet novelty index distinguishing univariate Type 1 and combinatorial Type 2 extrapolation under GCM2 SSP585."
+exdet_cap <- terra::clamp(r_exdet, lower = -1, upper = 1.5)
+exdet_pal <- c("#9E1B32", "#E07A5F", "#DDD9CE", "#4689B8", "#5E3C99")
+biodiv_map_continuous(
+  exdet_cap,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = exdet_pal,
+  limits = c(-1, 1.5),
+  breaks = c(-1, -0.5, 0, 0.5, 1, 1.5),
+  overlay_alpha = 0.66,
+  legend_title = "ExDet (< 0: univariate; > 1: combinatorial novelty)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)
+```
+
+:::
+
+## 4. Range-size change and model-free niche exposure
+
+`proj_all$src_summary` reports projected range-size change (`SRC`) under both full-dispersal and no-dispersal assumptions. Pairing that with model-free `esm_niche_exposure()` tests whether direct climatic displacement corroborates SDM range decline independently of model structure.
+
+```{r}
+niche_exp <- esm_niche_exposure(
+  env$current[[vars_sel]],
+  env$scenarios$gcm2_ssp585[[vars_sel]],
+  species = occ_clean$data[, c("x", "y")],
+  metric = "mahalanobis",
+  boundary_quantile = 0.95,
+  make_maps = TRUE,
+  map_mask = "all_valid",
+  n_threads = 2L
+)
+```
+
+```{r}
+#| echo: false
+#| results: asis
+src_sub <- proj_all$src_summary[proj_all$src_summary$scenario != "Current",
+                                c("scenario", "regime", "Area_Cur_km2", "Area_Fut_FullDisp_km2", "SRC_FullDisp", "SRC_NoDisp")]
+for (cn in c("Area_Cur_km2", "Area_Fut_FullDisp_km2", "SRC_FullDisp", "SRC_NoDisp")) {
+  src_sub[[cn]] <- round(src_sub[[cn]], 1)
+}
+cat(paste(knitr::kable(src_sub, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+Inspecting `niche_exp$summary` directly confirms that 100% of occupied virtual *Creta_orophila* sites shift away from their baseline climatic centroid under `GCM2 SSP585` (`mean_displacement` = 3.27 Mahalanobis units, with nearly 79% exceeding the 95th-percentile niche boundary):
+
+```{r}
+#| echo: false
+#| results: asis
+ne_s <- niche_exp$summary[, c(
+  "n_occupied", "boundary_Bq", "mean_displacement",
+  "mean_niche_shift", "pct_moving_away", "pct_exceeding"
+)]
+for (cn in names(ne_s)) if (is.numeric(ne_s[[cn]])) ne_s[[cn]] <- round(ne_s[[cn]], 2)
+cat(paste(knitr::kable(ne_s, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+Switch between the tabs below to compare projected SDM range-size change across all four future scenarios alongside the model-free climatic displacement surface across Crete:
+
+::: {.panel-tabset}
+
+### Range-size change across scenarios
+
+```{r}
+#| label: plot-src-scenarios
+#| code-fold: true
+#| code-summary: "Show range-size change dot-track chart code"
+#| dev: svglite
+#| fig.width: 8.2
+#| fig.height: 4.6
+#| fig.cap: "Projected range-size change (SRC, % under full dispersal) for virtual Creta_orophila across all four future climate scenarios under three threshold and novelty-truncation regimes (Opt Shape <= 50, Opt Shape <= 100, and MSSS Shape <= 100)."
+#| fig-alt: "Connected dot-track chart comparing projected percentage range-size change across four future climate scenarios under three threshold and Shape truncation regimes."
+keep_reg <- c("Opt_Shape50", "Opt_Shape100", "MSSS_Shape100")
+src_df <- proj_all$src_summary[
+  proj_all$src_summary$scenario != "Current" &
+    proj_all$src_summary$regime %in% keep_reg,
+  c("scenario", "regime", "SRC_FullDisp")
+]
+scen_lbl <- c(
+  gcm1_ssp245 = "GCM1 (SSP2-4.5)",
+  gcm2_ssp245 = "GCM2 (SSP2-4.5)",
+  gcm1_ssp585 = "GCM1 (SSP5-8.5)",
+  gcm2_ssp585 = "GCM2 (SSP5-8.5)"
+)
+reg_lbl <- c(
+  Opt_Shape50   = "Opt | Shape <= 50",
+  Opt_Shape100  = "Opt | Shape <= 100",
+  MSSS_Shape100 = "MSSS | Shape <= 100"
+)
+src_df$scen_clean <- factor(
+  scen_lbl[src_df$scenario],
+  levels = rev(unname(scen_lbl))
+)
+src_df$reg_clean <- factor(
+  reg_lbl[src_df$regime],
+  levels = unname(reg_lbl)
+)
+
+rng_df <- stats::aggregate(
+  SRC_FullDisp ~ scen_clean,
+  data = src_df,
+  FUN = function(v) c(lo = min(v), hi = max(v))
+)
+rng_df <- data.frame(
+  scen_clean = rng_df$scen_clean,
+  lo = rng_df$SRC_FullDisp[, "lo"],
+  hi = rng_df$SRC_FullDisp[, "hi"]
+)
+rng_df$y_idx <- as.integer(rng_df$scen_clean)
+rng_df$lbl <- sprintf("%.1f%% to %.1f%%", rng_df$lo, rng_df$hi)
+zebra_src <- rng_df[rng_df$y_idx %% 2L == 1L, ]
+
+reg_cols <- c(
+  "Opt | Shape <= 50"   = "#9E1B32",
+  "Opt | Shape <= 100"  = "#B85D19",
+  "MSSS | Shape <= 100" = "#1D5B53"
+)
+
+ggplot(src_df, aes(x = SRC_FullDisp, y = scen_clean)) +
+  geom_rect(
+    data = zebra_src,
+    aes(
+      xmin = -Inf, xmax = Inf,
+      ymin = y_idx - 0.44, ymax = y_idx + 0.44
+    ),
+    inherit.aes = FALSE, fill = "#F6F5F0"
+  ) +
+  geom_vline(
+    xintercept = 0, linetype = "dashed",
+    colour = "#5A6B78", linewidth = 0.55
+  ) +
+  geom_segment(
+    data = rng_df,
+    aes(x = lo, xend = hi, y = scen_clean, yend = scen_clean),
+    inherit.aes = FALSE, colour = "#5A6B78", linewidth = 2.0
+  ) +
+  geom_point(
+    aes(fill = reg_clean, shape = reg_clean),
+    colour = "white", size = 4.0, stroke = 0.65
+  ) +
+  geom_text(
+    data = rng_df,
+    aes(x = hi + 2.4, y = scen_clean, label = lbl),
+    inherit.aes = FALSE, hjust = 0,
+    family = "Palatino Linotype", fontface = "bold",
+    size = 3.2, colour = "#12201E"
+  ) +
+  scale_fill_manual(
+    values = reg_cols, name = "Threshold / novelty regime"
+  ) +
+  scale_shape_manual(
+    values = c(21, 22, 23), name = "Threshold / novelty regime"
+  ) +
+  scale_x_continuous(
+    limits = c(-102, 5), breaks = seq(-100, 0, by = 20)
+  ) +
+  labs(
+    x = "Projected range-size change (SRC, % relative to Current)",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 12.2, base_family = "Palatino Linotype") +
+  theme(
+    plot.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold"),
+    plot.margin = ggplot2::margin(10, 16, 8, 8)
+  )
+```
+
+### Model-free climatic exposure (GCM2 SSP585)
+
+```{r}
+#| label: map-niche-exposure
+#| code-fold: true
+#| code-summary: "Show model-free niche exposure map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Model-free Mahalanobis climatic displacement (esm_niche_exposure()) across Crete between Current climate and GCM2 SSP585 over 250 m SwissTopo/Imhof relief; warmer tones highlight areas experiencing the strongest multivariate climate shift."
+#| fig-alt: "Relief map of Crete showing model-free Mahalanobis climatic exposure between baseline and GCM2 SSP585."
+disp_cap <- terra::clamp(
+  niche_exp$maps[["displacement"]], lower = 2.5, upper = 7.0
+)
+biodiv_map_continuous(
+  disp_cap,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = suit_pal,
+  limits = c(2.5, 7.0),
+  breaks = c(2.5, 3.5, 4.5, 5.5, 6.5, 7.0),
+  overlay_alpha = 0.66,
+  legend_title = "Model-free climatic displacement (Mahalanobis D)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)
+```
+
+:::
+
+## 5. Compact 64-bit bit-packed range cubes (`esm_cube_*`)
+
+Writing separate binary GeoTIFF files for hundreds of species across multiple GCMs, SSPs, and extrapolation regimes quickly multiplies disk usage and raster I/O time. `fastesm` stores binary multi-species ranges in compact bit-packed `esm_cube` v1 archives (one bit per valid land cell per species) that stream directly into `fastbiodiv` and `fastcons`.
+
+Below we project three **virtual** Crete flora taxa (`Creta_orophila`, `Creta_sitiae`, `Creta_messarae`) as shards, merge them into one cube via `esm_cube_merge()`, reopen the archive with `esm_cube_open()`, slice binary presence matrices (`esm_cube_slice()`), compute 64-bit popcount richness (`esm_cube_richness()`), and export richness rasters (`esm_cube_to_raster()`).
+
+```{r}
+cube_root <- tempfile("fastesm_cube_")
+shard_dir <- file.path(cube_root, "shards")
+cube_dir  <- file.path(cube_root, "cube")
+
+virtual_taxa <- c("Creta_orophila", "Creta_sitiae", "Creta_messarae")
+shard_tables <- vector("list", length(virtual_taxa))
+grid_meta_ref <- NULL
+
+for (i in seq_along(virtual_taxa)) {
+  sp <- virtual_taxa[i]
+  sub_occ <- crete_occurrences[
+    crete_occurrences$species == sp, c("species", "x", "y")
+  ]
+  cln_i <- esm_clean_occurrences(
+    sub_occ, env$current,
+    lon = "x", lat = "y", species = "species"
+  )
+  acc_i <- esm_accessible_area(
+    cln_i$data, env$current,
+    method = "convex_hull_buffer",
+    buffer_m = 20000, study_mask = crete_boundary
+  )
+  ds_i <- esm_sample_pseudoabs(
+    cln_i$data, env$current,
+    accessible_area = acc_i, method = "random",
+    pa_ratio = 5, n_replicates = 1L, seed = 450L + i
+  )
+  fl_i <- esm_make_folds(
+    ds_i, method = "spatial_block", k = 3L, seed = 460L + i
+  )
+  ft_i <- esm_fit(
+    ds_i, vars = vars_sel, folds = fl_i, algorithm = "rf",
+    num_trees = 60L, cv_num_trees = 30L,
+    n_threads = 2L, seed = 470L + i
+  )
+  ev_i <- esm_evaluate(ft_i, sfbi_method = "kde")
+  pr_i <- esm_project(
+    ft_i,
+    scenarios = scen_list[c("Current", "gcm2_ssp585")],
+    eval = ev_i,
+    baseline = "Current",
+    valid_cells = valid_cells,
+    shard_dir = shard_dir,
+    species_id = sp,
+    return_matrices = FALSE,
+    n_threads = 2L
+  )
+  shard_tables[[i]] <- pr_i$shard_table
+  if (is.null(grid_meta_ref)) grid_meta_ref <- pr_i$grid_meta
+}
+```
+
+Merge the three species shards into one bit-packed `esm_cube` directory, reopen the archive, and unpack richness directly in C++17:
+
+```{r results = "hide"}
+all_shards <- do.call(rbind, shard_tables)
+sp_meta <- data.frame(species = virtual_taxa, stringsAsFactors = FALSE)
+
+merged_cube <- esm_cube_merge(
+  cube_dir = cube_dir,
+  shard_table = all_shards,
+  grid_meta = grid_meta_ref,
+  species_meta = sp_meta
+)
+merged_cube
+```
+
+```{r echo = FALSE}
+cube_summary <- capture.output(merged_cube)
+writeLines(sub(
+  merged_cube$cube_dir, "<tempdir>/fastesm_cube/cube", cube_summary,
+  fixed = TRUE
+))
+```
+
+```{r}
+cube <- esm_cube_open(cube_dir)
+reg1 <- cube$regimes[1]
+
+mat_cur <- esm_cube_slice(cube, regime = reg1, scenario = "Current")
+sr_vec  <- esm_cube_richness(cube, regime = reg1, scenario = "Current")
+sr_cur  <- esm_cube_to_raster(
+  cube, regime = reg1, scenario = "Current", mode = "richness"
+)
+sr_fut  <- esm_cube_to_raster(
+  cube, regime = reg1, scenario = "gcm2_ssp585", mode = "richness"
+)
+```
+
+```{r}
+#| echo: false
+#| results: asis
+tbl_cube <- data.frame(
+  `Slot / Call` = c(
+    "`cube$n_valid_cells`", "`cube$n_species`",
+    "`esm_cube_slice()`", "`esm_cube_richness()`", "`esm_cube_to_raster()`"
+  ),
+  `Type & size` = c(
+    sprintf("integer (%d cells)", cube$n_valid_cells),
+    sprintf("integer (%d virtual species, %d u64 word/cell)", cube$n_species, cube$n_sp_words),
+    sprintf("integer matrix (%d x %d)", nrow(mat_cur), ncol(mat_cur)),
+    sprintf("integer vector (length %d, max = %d)", length(sr_vec), max(sr_vec)),
+    sprintf("SpatRaster (%d x %d, 1 km EPSG:2100)", nrow(sr_cur), ncol(sr_cur))
+  ),
+  `Description` = c(
+    "Number of valid Crete land cells packed into each binary scenario file.",
+    "Count of virtual taxa stored inside bit-packed 64-bit words per cell.",
+    "Binary 0/1 species-by-cell presence matrix unpacked directly in C++17.",
+    "Richness counts summed directly over packed 64-bit words via popcount.",
+    "Spatial richness raster ready for mapping or downstream analysis in `fastbiodiv`."
+  ),
+  check.names = FALSE
+)
+cat(paste(knitr::kable(tbl_cube, format = "pipe"), collapse = "\n"), "\n")
+```
+
+Actual cell-level richness distribution unpacked from `sr_vec` (`table(sr_vec)` across all valid Crete land cells):
+
+```{r}
+#| echo: false
+#| results: asis
+sr_tab <- as.data.frame(table(richness = sr_vec))
+names(sr_tab) <- c("Virtual species count per 1 km cell", "Number of Crete land cells")
+cat(paste(knitr::kable(sr_tab, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+```{r}
+#| label: map-cube-richness
+#| code-fold: true
+#| code-summary: "Show cube richness map code"
+#| fig.width: 7.8
+#| fig.height: 7.9
+#| fig.cap: "Three-species richness for virtual Creta_orophila, Creta_sitiae, and Creta_messarae unpacked directly from the bit-packed esm_cube archive under (a) Current climate and (b) GCM2 SSP585."
+#| fig-alt: "Two-panel Crete relief map showing three-species virtual flora richness unpacked from esm_cube under current climate and GCM2 SSP585."
+sr_pal <- rev(biodiv_palette("spectral_diverging", 100L))
+
+p_r1 <- biodiv_map_continuous(
+  sr_cur,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = sr_pal,
+  limits = c(0, 3),
+  breaks = 0:3,
+  overlay_alpha = 0.66,
+  legend_title = "Virtual species richness (Current, 0 to 3)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)$plot +
+  annotate(
+    "label", x = 714000, y = 3951500,
+    label = "(a) Current cube richness",
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+p_r2 <- biodiv_map_continuous(
+  sr_fut,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = sr_pal,
+  limits = c(0, 3),
+  breaks = 0:3,
+  overlay_alpha = 0.66,
+  legend_title = "Virtual species richness (GCM2 SSP585, 0 to 3)",
+  scalebar = FALSE,
+  north_arrow = FALSE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)$plot +
+  annotate(
+    "label", x = 714000, y = 3951500,
+    label = "(b) Future GCM2 SSP585 cube richness",
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+p_r1 / p_r2
+```
+
+## References
+
+- Elith, J., Kearney, M., & Phillips, S. (2010). The art of modelling range-shifting species. *Methods in Ecology and Evolution*, 1(4), 330-342. https://doi.org/10.1111/j.2041-210X.2010.00036.x
+- Mesgaran, M. B., Cousens, R. D., & Webber, B. L. (2014). Here be dragons: a tool for quantifying novelty due to covariate range and correlation change when projecting species distribution models. *Diversity and Distributions*, 20(10), 1147-1159. https://doi.org/10.1111/ddi.12209
+- Meyer, H., & Pebesma, E. (2021). Predicting into unknown space? Estimating the area of applicability of spatial prediction models. *Methods in Ecology and Evolution*, 12(9), 1620-1633. https://doi.org/10.1111/2041-210X.13650
+- Schumacher, F. L., Knoth, C., Ludwig, M., & Meyer, H. (2025). Estimation of local training data point densities to support the assessment of spatial prediction uncertainty. *Geoscientific Model Development*, 18(24), 10185-10202. https://doi.org/10.5194/gmd-18-10185-2025
+- Velazco, S. J. E., Rose, M. B., De Marco, P., Regan, H. M., & Franklin, J. (2024). How far can I extrapolate my species distribution model? Exploring shape, a novel method. *Ecography*, 2024(3), e06992. https://doi.org/10.1111/ecog.06992

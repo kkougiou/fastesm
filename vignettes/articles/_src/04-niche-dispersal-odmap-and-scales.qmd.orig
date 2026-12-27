@@ -1,0 +1,524 @@
+---
+title: "4. Niche dynamics, dispersal, ODMAP v1.0, and prediction scales"
+format: html
+---
+
+::: {.callout-note}
+## Virtual Crete Flora teaching dataset
+All species (`Creta_orophila`, `Creta_sitiae`, `Creta_messarae`, and the other nine `Creta_*` taxa), the ultrametric phylogeny `crete_tree`, and climate scenarios in this guide are **virtual (simulated)** teaching datasets built on 250 m Crete topography (`EPSG:2100`, Greek Grid). They are not real Cretan endemic plants.
+
+**Crete elevation data**
+
+produced using Copernicus WorldDEM™-90 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved.
+
+The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM™-90.
+
+GPL-3 covers the package code. The Copernicus licence governs the elevation data and their derivatives. If you grant others the right to distribute the original or modified data or communicate them to the public, you must bind them to Article 6(a)–(d), including the applicable source and liability notices and the prohibition on implying official endorsement.
+:::
+
+Correlative suitability maps answer only part of a biogeographical study. Ecologists routinely also ask how strongly two species' niches overlap, how vulnerable a narrow endemic is to projected climate shifts, how phylogenetic history informs ultra-rare taxa, which suitable patches are actually reachable via realistic dispersal, and how to export transparent reporting tables. This guide demonstrates niche dynamics, `esm_cnfa()`, `esm_phylo_impute_niche()`, `esm_restrict_projection()` (`OBR`), cellular-automaton dispersal (`esm_simulate_dispersal()`), concise ODMAP v1.0 export (`esm_extract_odmap()`), and the `fastesm` **Prediction Scale Contract**.
+
+## 1. Niche overlap, breadth, truncation, and ellipsoid hypervolumes
+
+We compare three biogeographically contrasting **virtual** Crete taxa: high-mountain *Creta_orophila* (Lefka Ori and Mt. Psiloritis), warm dry eastern *Creta_sitiae*, and central lowland *Creta_messarae*.
+
+- **`esm_niche_overlap()`** runs compiled C++17 PCA-env density estimation (Broennimann et al., 2012), returning Schoener's *D*, Warren's *I*, and COUE Expansion / Stability / Unfilling metrics.
+- **`esm_niche_breadth()`** and **`esm_niche_truncation()`** measure niche breadth, marginality, specialisation, and the Potential Niche Truncation Index (`PNTI`).
+- **`esm_ellipsoid_overlap()`** evaluates multivariate ellipsoid volumes with scrambled quasi-Monte Carlo integration (`integration_se`).
+
+```{r}
+library(fastesm)
+library(esmverse)
+library(fastrelief)
+library(terra)
+library(sf)
+
+env <- crete_load_env(include_relief = TRUE)
+data("crete_occurrences", package = "esmverse")
+data("crete_focal_raw", package = "esmverse")
+data("crete_target_group", package = "esmverse")
+data("crete_boundary", package = "esmverse")
+data("crete_tree", package = "esmverse")
+
+vars_sel <- c("temp", "aridity", "slope", "soil_ph")
+env_cur <- env$current[[vars_sel]]
+env_fut <- env$scenarios$gcm2_ssp585[[vars_sel]]
+
+bg_raw <- terra::values(env_cur, mat = TRUE)
+bg_all <- as.data.frame(
+  bg_raw[stats::complete.cases(bg_raw), , drop = FALSE]
+)
+
+occ_oro <- crete_occurrences[
+  crete_occurrences$species == "Creta_orophila", c("x", "y")
+]
+occ_sit <- crete_occurrences[
+  crete_occurrences$species == "Creta_sitiae", c("x", "y")
+]
+occ_mes <- crete_occurrences[
+  crete_occurrences$species == "Creta_messarae", c("x", "y")
+]
+
+e_oro <- terra::extract(env_cur, occ_oro, ID = FALSE)
+e_sit <- terra::extract(env_cur, occ_sit, ID = FALSE)
+e_mes <- terra::extract(env_cur, occ_mes, ID = FALSE)
+```
+
+Run compiled PCA-env overlap (`esm_niche_overlap()`), niche truncation (`esm_niche_truncation()`), and ellipsoid hypervolume overlap (`esm_ellipsoid_overlap()`):
+
+```{r}
+ov_oro_sit <- esm_niche_overlap(
+  e_oro, e_sit, bg1 = bg_all, bg2 = bg_all,
+  n_perm = 99L, seed = 501L, n_threads = 2L
+)
+ov_sit_mes <- esm_niche_overlap(
+  e_sit, e_mes, bg1 = bg_all, bg2 = bg_all,
+  n_perm = 99L, seed = 502L, n_threads = 2L
+)
+tr_oro <- esm_niche_truncation(
+  occ_env = e_oro, bg_env = bg_all, n_threads = 2L
+)
+el_oro_sit <- esm_ellipsoid_overlap(
+  e_oro, e_sit, method = "cov",
+  n_qmc = 4096L, seed = 503L, n_threads = 2L
+)
+```
+
+```{r}
+#| echo: false
+#| results: asis
+tbl_niche <- data.frame(
+  `Comparison / Metric` = c(
+    "Virtual *Creta_orophila* vs *Creta_sitiae* (PCA-env)",
+    "Virtual *Creta_sitiae* vs *Creta_messarae* (PCA-env)",
+    "Virtual *Creta_orophila* vs *Creta_sitiae* (Ellipsoid)",
+    "Virtual *Creta_orophila* niche truncation (`PNTI`)"
+  ),
+  `Key estimates` = c(
+    sprintf("Schoener's D = %.3f | Warren's I = %.3f", ov_oro_sit$D, ov_oro_sit$I),
+    sprintf("Schoener's D = %.3f | Warren's I = %.3f", ov_sit_mes$D, ov_sit_mes$I),
+    sprintf("Jaccard overlap = %.3f (SE = %.4f)", el_oro_sit$overlap$jaccard, el_oro_sit$overlap$integration_se),
+    sprintf("PNTI = %.3f (risk tier: %s)", tr_oro$PNTI, tr_oro$risk_tier)
+  ),
+  `Description` = c(
+    "Mountain vs warm-eastern virtual taxa occupy nearly disjoint thermal zones.",
+    "Warm eastern hills and central lowland taxa share broader climatic overlap.",
+    "Multivariate ellipsoid hypervolumes corroborate the low overlap seen in PCA-env space.",
+    "Evaluates how much of the occupied niche edge abuts the island's available climate margin."
+  ),
+  check.names = FALSE
+)
+cat(paste(knitr::kable(tbl_niche, format = "pipe"), collapse = "\n"), "\n")
+```
+
+## 2. Climate-Niche Factor Analysis (`esm_cnfa()`) and phylogenetic imputation (`esm_phylo_impute_niche()`)
+
+- **`esm_cnfa()`** implements Climate-Niche Factor Analysis (Rinnan & Lawler, 2019), decomposing species climate vulnerability into **marginality** (how far the species' mean climate sits from Crete's average), **specialisation** (how narrow its tolerance is), **sensitivity**, and **exposure** under `gcm2_ssp585`.
+- **`esm_phylo_impute_niche()`** implements phylogenetic niche imputation (Mondanaro et al., 2023) using `crete_tree` to infer climate marginality and suitability for ultra-rare virtual taxa (`Creta_gramvousae` with 12 records and `Creta_samariae` with 14 records) borrowing evolutionary signal from better-sampled relatives.
+
+```{r}
+cnfa_oro <- esm_cnfa(
+  env_cur = env_cur,
+  species = occ_oro,
+  env_fut = env_fut,
+  make_maps = TRUE,
+  n_threads = 2L
+)
+
+sp_list <- split(
+  crete_occurrences[, c("x", "y")],
+  crete_occurrences$species
+)
+phylo_imp <- esm_phylo_impute_niche(
+  env_cur = env_cur,
+  species_list = sp_list,
+  tree = crete_tree,
+  min_occ = 15L,
+  project = TRUE,
+  n_threads = 2L
+)
+```
+
+```{r}
+#| echo: false
+#| results: asis
+imp_sp <- phylo_imp$summary$species[phylo_imp$summary$method == "imputed"]
+tbl_cnfa <- data.frame(
+  `Slot / Call` = c(
+    "`cnfa_oro$marginality`", "`cnfa_oro$specialization`", "`cnfa_oro$sensitivity`",
+    "`cnfa_oro$departure`", "`phylo_imp$summary`"
+  ),
+  `Type & size` = c(
+    sprintf("numeric (%.3f)", cnfa_oro$marginality),
+    sprintf("numeric (%.3f)", cnfa_oro$specialization),
+    sprintf("numeric (%.3f)", cnfa_oro$sensitivity),
+    sprintf("numeric (%.3f)", cnfa_oro$departure),
+    sprintf("data.frame (%d taxa; %d imputed)", nrow(phylo_imp$summary), length(imp_sp))
+  ),
+  `Description` = c(
+    "Distance between occupied climate centroid and Crete's overall climate mean.",
+    "Ratio of overall island climate variance to the species' narrow occupied variance.",
+    "Combined intrinsic vulnerability reflecting both marginality and specialisation.",
+    "Magnitude of projected climatic departure across occupied sites under GCM2 SSP585.",
+    paste("Ultra-rare virtual taxa (< 15 records) imputed via `crete_tree`:", paste(imp_sp, collapse = ", "))
+  ),
+  check.names = FALSE
+)
+cat(paste(knitr::kable(tbl_cnfa, format = "pipe"), collapse = "\n"), "\n")
+```
+
+Inspecting `phylo_imp$summary` directly shows which virtual Crete taxa were modelled directly versus imputed from their evolutionary relatives in `crete_tree`:
+
+```{r}
+#| echo: false
+#| results: asis
+pi_show <- utils::head(phylo_imp$summary, 8L)
+for (cn in names(pi_show)) if (is.numeric(pi_show[[cn]])) pi_show[[cn]] <- round(pi_show[[cn]], 3)
+cat(paste(knitr::kable(pi_show, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+## 3. Separate occupied from potential habitat (`esm_restrict_projection()`) and simulate dispersal
+
+Even when a distant mountain range has suitable climate, a poor disperser may never have reached it. **`esm_restrict_projection()`** implements five post-hoc spatial restriction methods (`OBR`, `LQ`, `PRES`, `MCP`, `BMCP`; adapted from the four a posteriori rules of Mendes et al., 2020 and `flexsdm::msdm_posteriori()`, Velazco et al., 2022). In `fastesm`, **`method = "OBR"`** applies an 8-neighbour Union-Find mask that retains only contiguous suitable patches containing at least one confirmed presence and zeros out unoccupied patches (equivalent to `flexsdm` `"pres"`, and distinct from Mendes et al., 2020's distance-thresholded `OBR` rule), whereas `method = "LQ"` retains nearby unoccupied patches within the lower quantile of inter-occupied-patch distances and `method = "PRES"` applies a local distance-to-presence kernel.
+
+Next, **`esm_simulate_dispersal()`** simulates step-by-step colonisation from observed baseline sites into moderate-emissions `gcm1_ssp245` habitat across three compiled cellular-automaton engines:
+
+- **`radial_maturity`** (adapted from Engler et al., 2012): radial dispersal kernel with optional juvenile maturation delay (`ini_mat_age`, `full_mat_age`) and rare long-distance dispersal (`ldd_freq`).
+- **`moore_weighted`** (adapted from Nobis & Normand, 2014): 3 x 3 Moore neighbourhood suitability-power transitions (`moore_p_exp`, `moore_p_extinct`, `moore_p_corner`).
+- **`radial_suitability`** (conceptually adapted from Shipley et al., 2022): suitability-gated radial expansion (note: when `ini_mat_age = 1L`, `full_mat_age = 1L`, and `ldd_freq = 0`, `radial_maturity` and `radial_suitability` evaluate identically).
+
+```{r}
+occ_clean <- esm_clean_occurrences(
+  crete_focal_raw, env$current,
+  thin_dist_m = 2000, seed = 101L
+)
+m_hybrid <- esm_accessible_area(
+  occ_clean$data, env$current,
+  method = "hybrid_eoo", study_mask = crete_boundary
+)
+effort_kde <- esm_kde_bias(
+  crete_target_group[, c("x", "y")], env$current,
+  bandwidth_m = 12000, method = "grid_fast", n_threads = 2L
+)
+
+pa_data <- esm_sample_pseudoabs(
+  occ_clean$data, env$current, accessible_area = m_hybrid,
+  method = "target_group", target_weights = effort_kde,
+  pa_ratio = 5, n_replicates = 2L, seed = 202L
+)
+folds_sb <- esm_make_folds(
+  pa_data, method = "spatial_block", k = 4L, seed = 504L
+)
+fit_rf <- esm_fit(
+  pa_data, vars = vars_sel, folds = folds_sb, algorithm = "rf",
+  num_trees = 140L, cv_num_trees = 70L,
+  n_threads = 2L, seed = 505L
+)
+eval_rf <- esm_evaluate(fit_rf, sfbi_method = "kde")
+
+env_ssp245 <- env$scenarios$gcm1_ssp245[[vars_sel]]
+proj_2 <- esm_project(
+  fit_rf,
+  scenarios = list(Current = env_cur, gcm1_ssp245 = env_ssp245),
+  eval = eval_rf,
+  baseline = "Current",
+  n_threads = 2L
+)
+
+vc <- proj_2$grid_meta$valid_cells
+r_tmpl <- terra::rast(env_cur[[1]])
+terra::values(r_tmpl) <- NA_real_
+suit_cur <- r_tmpl; suit_cur[vc] <- proj_2$suitability[, "Current"]
+suit_fut <- r_tmpl; suit_fut[vc] <- proj_2$suitability[, "gcm1_ssp245"]
+```
+
+Compute baseline niche breadth and apply Occurrence-Based Restriction (`OBR`) to separate occupied ridges from distant potential habitat:
+
+```{r}
+br_oro <- esm_niche_breadth(
+  suitability = suit_cur, env_data = bg_all, occ_env = e_oro
+)
+
+obr_cur <- esm_restrict_projection(
+  proj_raster = suit_cur,
+  pres_coords = occ_clean$data[, c("x", "y")],
+  method = "OBR",
+  threshold = eval_rf$metrics$Threshold,
+  output = "continuous",
+  n_threads = 2L
+)
+```
+
+Rasterise the initial baseline occupancy cells, build a three-step suitability trajectory from Current to `gcm1_ssp245`, and compare all three cellular-automaton dispersal engines:
+
+```{r}
+occ_vect <- terra::vect(
+  occ_clean$data, geom = c("x", "y"), crs = terra::crs(suit_cur)
+)
+init_occ <- terra::rasterize(
+  occ_vect, suit_cur, fun = "count", background = 0
+)
+init_occ <- terra::mask(terra::ifel(init_occ > 0, 1, 0), suit_cur)
+suit_series <- c(suit_cur, 0.5 * (suit_cur + suit_fut), suit_fut)
+
+disp_rad <- esm_simulate_dispersal(
+  init_occ = init_occ, suit_stack = suit_series,
+  engine = "radial_maturity", suit_scale = "0_1",
+  disp_kernel = c(0.18), ini_mat_age = 2L, full_mat_age = 3L,
+  ldd_freq = 0.01, suit_threshold = 0.35,
+  steps_per_period = 2L, n_reps = 20L, seed = 506L, n_threads = 2L
+)
+
+disp_moore <- esm_simulate_dispersal(
+  init_occ = init_occ, suit_stack = suit_series,
+  engine = "moore_weighted", suit_scale = "0_1",
+  moore_p_exp = 3.0, moore_p_extinct = 0.12,
+  suit_threshold = 0.35,
+  steps_per_period = 2L, n_reps = 20L, seed = 507L, n_threads = 2L
+)
+
+disp_suit <- esm_simulate_dispersal(
+  init_occ = init_occ, suit_stack = suit_series,
+  engine = "radial_suitability", suit_scale = "0_1",
+  disp_kernel = c(0.18),
+  suit_threshold = 0.35,
+  steps_per_period = 2L, n_reps = 20L, seed = 508L, n_threads = 2L
+)
+```
+
+```{r}
+#| echo: false
+#| results: asis
+d_vals <- list(
+  radial_maturity = terra::values(disp_rad$prob_final, mat = FALSE),
+  moore_weighted = terra::values(disp_moore$prob_final, mat = FALSE),
+  radial_suitability = terra::values(disp_suit$prob_final, mat = FALSE)
+)
+tbl_disp <- data.frame(
+  `Dispersal engine` = c("`radial_maturity`", "`moore_weighted`", "`radial_suitability`"),
+  `Colonised cells (p >= 0.10)` = vapply(d_vals, function(v) sum(v >= 0.10, na.rm = TRUE), integer(1)),
+  `Core occupied cells (p >= 0.50)` = vapply(d_vals, function(v) sum(v >= 0.50, na.rm = TRUE), integer(1)),
+  `Mean occupancy prob. (p > 0)` = round(vapply(d_vals, function(v) mean(v[v > 0], na.rm = TRUE), numeric(1)), 3),
+  `Key biological mechanism` = c(
+    "Juvenile maturation delay slows expansion while rare LDD seeds occasional stepping stones.",
+    "Dense 3 x 3 Moore neighbourhood stepping with stochastic local extinction risk.",
+    "Immediate suitability-gated radial expansion without a juvenile maturity lag."
+  ),
+  check.names = FALSE
+)
+cat(paste(knitr::kable(tbl_disp, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+::: {.panel-tabset}
+
+### OBR spatial restriction
+
+```{r}
+#| label: map-obr-compare
+#| code-fold: true
+#| code-summary: "Show OBR before/after map code"
+#| fig.width: 7.8
+#| fig.height: 7.9
+#| fig.cap: "Virtual Creta_orophila baseline suitability (a) unrestricted potential habitat versus (b) occupied-patch-only restriction (method = 'OBR', equivalent to flexsdm 'pres'; adapted from Mendes et al., 2020; Velazco et al., 2022) zeroing out unoccupied suitable ridges."
+#| fig-alt: "Two-panel Crete relief map comparing unrestricted potential suitability in panel a with Occurrence-Based Restricted suitability in panel b."
+library(ggplot2)
+library(patchwork)
+
+rel_crete <- biodiv_relief(
+  env$relief,
+  relief_style = "hypso_swiss",
+  sea_style = "coastal",
+  z_factor = 3.2,
+  shade_k = c(0.24, 0.92),
+  local_relief_radius_m = 3000,
+  n_threads = 2L
+)
+suit_pal <- grDevices::colorRampPalette(
+  c(
+    "#224B5E", "#4A7D82", "#94B594", "#EDC775",
+    "#E09351", "#DF7E66", "#B75347", "#6D2F20"
+  ),
+  space = "Lab"
+)(100L)
+
+p_pot <- biodiv_map_continuous(
+  suit_cur,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = suit_pal,
+  limits = c(0, 1),
+  breaks = seq(0, 1, by = 0.2),
+  overlay_alpha = 0.66,
+  legend_title = "Unrestricted potential suitability (0 to 1)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)$plot +
+  annotate(
+    "label", x = 714000, y = 3951500,
+    label = "(a) Unrestricted potential habitat",
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+p_obr <- biodiv_map_continuous(
+  obr_cur$raster,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = suit_pal,
+  limits = c(0, 1),
+  breaks = seq(0, 1, by = 0.2),
+  overlay_alpha = 0.66,
+  legend_title = "OBR-restricted suitability (0 to 1)",
+  scalebar = FALSE,
+  north_arrow = FALSE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)$plot +
+  annotate(
+    "label", x = 714000, y = 3951500,
+    label = "(b) Occurrence-Based Restriction (OBR)",
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+p_pot / p_obr
+```
+
+### Dispersal: `radial_maturity`
+
+```{r}
+#| label: map-disp-rad
+#| code-fold: true
+#| code-summary: "Show radial_maturity dispersal map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Final colonisation probability under GCM1 SSP245 simulated with engine = 'radial_maturity' over 250 m SwissTopo/Imhof Crete relief (maturity delay 2 to 3 steps plus rare LDD; adapted from Engler et al., 2012)."
+#| fig-alt: "Relief map of Crete showing simulated colonisation probability under GCM1 SSP245 using the radial_maturity cellular automaton engine."
+biodiv_map_continuous(
+  disp_rad$prob_final,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = suit_pal,
+  limits = c(0, 1),
+  breaks = seq(0, 1, by = 0.2),
+  overlay_alpha = 0.66,
+  legend_title = "Occupancy prob. (radial_maturity, GCM1 SSP245)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)
+```
+
+### Dispersal: `moore_weighted`
+
+```{r}
+#| label: map-disp-moore
+#| code-fold: true
+#| code-summary: "Show moore_weighted dispersal map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Final colonisation probability under GCM1 SSP245 simulated with engine = 'moore_weighted' over 250 m SwissTopo/Imhof Crete relief (3 x 3 Moore neighbourhood suitability transitions; adapted from Nobis & Normand, 2014)."
+#| fig-alt: "Relief map of Crete showing simulated colonisation probability under GCM1 SSP245 using the moore_weighted cellular automaton engine."
+biodiv_map_continuous(
+  disp_moore$prob_final,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = suit_pal,
+  limits = c(0, 1),
+  breaks = seq(0, 1, by = 0.2),
+  overlay_alpha = 0.66,
+  legend_title = "Occupancy prob. (moore_weighted, GCM1 SSP245)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)
+```
+
+### Dispersal: `radial_suitability`
+
+```{r}
+#| label: map-disp-suit
+#| code-fold: true
+#| code-summary: "Show radial_suitability dispersal map code"
+#| fig.width: 7.8
+#| fig.height: 4.1
+#| fig.cap: "Final colonisation probability under GCM1 SSP245 simulated with engine = 'radial_suitability' over 250 m SwissTopo/Imhof Crete relief (suitability-gated radial kernel; adapted from Shipley et al., 2022)."
+#| fig-alt: "Relief map of Crete showing simulated colonisation probability under GCM1 SSP245 using the radial_suitability cellular automaton engine."
+biodiv_map_continuous(
+  disp_suit$prob_final,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = suit_pal,
+  limits = c(0, 1),
+  breaks = seq(0, 1, by = 0.2),
+  overlay_alpha = 0.66,
+  legend_title = "Occupancy prob. (radial_suitability, GCM1 SSP245)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)
+```
+
+:::
+
+## 4. Concise ODMAP v1.0 protocol export (`esm_extract_odmap()`)
+
+Transparent SDM reporting follows the **ODMAP v1.0** protocol (Zurell et al., 2020). `esm_extract_odmap()` returns a 65-row `data.frame` (`Section`, `Subsection`, `Element`, `Content`) populated automatically from the stages recorded inside `fit_rf`, combined with concise study-level keys supplied via `study_meta`:
+
+```{r}
+odmap <- esm_extract_odmap(
+  fit_rf,
+  study_meta = list(
+    "Author names" = "John Doe",
+    "Study title" = "Virtual Crete Flora ESM Tutorial",
+    "Focal taxon" = "Creta_orophila (virtual species)",
+    "Location" = "Crete, Greece",
+    "Spatial extent" = "Crete, Greece (EPSG:2100, 1 km grid)",
+    "Model objective" = "Inference and scenario projection"
+  )
+)
+n_filled <- sum(!grepl("TO_FILL", odmap$Content, fixed = TRUE))
+c(total_elements = nrow(odmap), auto_populated = n_filled)
+```
+
+```{r}
+#| echo: false
+#| results: asis
+od_show <- odmap[!grepl("TO_FILL", odmap$Content, fixed = TRUE),
+                 c("Section", "Subsection", "Element", "Content")]
+od_show <- utils::head(od_show, 12L)
+cat(paste(knitr::kable(od_show, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+## 5. The `fastesm` Prediction Scale Contract
+
+::: {.callout-warning}
+## Never average incompatible prediction scales across learners
+The prediction scale determines which outputs we can combine. A number between zero and one may express proximity to the climatic centroid, a vote share or a probability. Check the scale recorded by `esm_fit()` or `esm_fit_multi()` before using `esm_ensemble()` or `esm_favourability()`.
+
+1. **`probability` (`[0, 1]`):** `rf`, `glm`, `gam`, `ann`, `gbm`, `maxnet`, `sre`, `mars`, `svm`, `firth_glm` (and `qda` when `mode = "posterior"`). `esm_favourability()` requires a documented training prior for each retained member. MaxNet cloglog or logistic output, mixed priors and undocumented fits require an explicit prior and calibration evidence. Vote shares remain ineligible.
+2. **`intensity` (`>= 0`):** `ppm` (penalised Poisson point process; Warton & Shepherd, 2010). Represents expected occurrence density per unit area (optional effort offset); evaluate separately or transform explicitly before multi-learner comparison.
+3. **`niche_distance`** is the scale label for default `qda`. The score is Mahalanobis proximity `exp(-0.5 * D^2)` in `(0, 1]`. It peaks at the occupied centroid and decreases with distance. Use `mode = "posterior"` for a two-class posterior.
+:::
+
+## References
+
+- Broennimann, O., Fitzpatrick, M. C., Pearman, P. B., Petitpierre, B., Pellissier, L., Yoccoz, N. G., Thuiller, W., Fortin, M.-J., Randin, C., Zimmermann, N. E., Graham, C. H., & Guisan, A. (2012). Measuring ecological niche overlap from occurrence and spatial environmental data. *Global Ecology and Biogeography*, 21(4), 481-497. https://doi.org/10.1111/j.1466-8238.2011.00698.x
+- Engler, R., Hordijk, W., & Guisan, A. (2012). The MIGCLIM R package - seamless integration of dispersal constraints into projections of species distribution models. *Ecography*, 35(10), 872-878. https://doi.org/10.1111/j.1600-0587.2012.07608.x
+- Mendes, P., Velazco, S. J. E., de Andrade, A. F. A., & De Marco, P. (2020). Dealing with overprediction in species distribution models: How adding distance constraints can improve model accuracy. *Ecological Modelling*, 431, 109180. https://doi.org/10.1016/j.ecolmodel.2020.109180
+- Mondanaro, A., Di Febbraro, M., Castiglione, S., Melchionna, M., Serio, C., Girardi, G., Belfiore, A. M., & Raia, P. (2023). ENphylo: A new method to model the distribution of extremely rare species. *Methods in Ecology and Evolution*, 14(3), 911-922. https://doi.org/10.1111/2041-210X.14066
+- Nobis, M. P., & Normand, S. (2014). KISSMig - a simple model for R to account for limited migration in analyses of species distributions. *Ecography*, 37(12), 1282-1287. https://doi.org/10.1111/ecog.00930
+- Rinnan, D. S., & Lawler, J. (2019). Climate-niche factor analysis: a spatial approach to quantifying species vulnerability to climate change. *Ecography*, 42(9), 1494-1503. https://doi.org/10.1111/ecog.03937
+- Shipley, B. R., Bach, R., Do, Y., Strathearn, H., McGuire, J. L., & Dilkina, B. (2022). megaSDM: integrating dispersal and time-step analyses into species distribution models. *Ecography*, 2022(1), e05450. https://doi.org/10.1111/ecog.05450
+- Velazco, S. J. E., Rose, M. B., de Andrade, A. F. A., Minoli, I., & Franklin, J. (2022). flexsdm: An R package for supporting a comprehensive and flexible species distribution modelling workflow. *Methods in Ecology and Evolution*, 13(8), 1661-1669. https://doi.org/10.1111/2041-210X.13874
+- Warton, D. I., & Shepherd, L. C. (2010). Poisson point process models solve the "pseudo-absence problem" for presence-only data in ecology. *The Annals of Applied Statistics*, 4(3), 1383-1402. https://doi.org/10.1214/10-AOAS331
+- Zurell, D., Franklin, J., König, C., Bouchet, P. J., Dormann, C. F., Elith, J., Fandos, G., Feng, X., Guillera-Arroita, G., Guisan, A., Lahoz-Monfort, J. J., Leitão, P. J., Park, D. S., Peterson, A. T., Rapacciuolo, G., Schmatz, D. R., Schröder, B., Serra-Diaz, J. M., Thuiller, W., Yates, K. L., Zimmermann, N. E., & Merow, C. (2020). A standard protocol for reporting species distribution models. *Ecography*, 43(9), 1261-1277. https://doi.org/10.1111/ecog.04960

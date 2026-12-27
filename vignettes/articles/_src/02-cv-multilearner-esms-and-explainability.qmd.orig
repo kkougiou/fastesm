@@ -1,0 +1,790 @@
+---
+title: "2. Cross-validation, multi-learner ESMs, nulls, and Shapley"
+format: html
+---
+
+::: {.callout-note}
+## Virtual Crete Flora teaching dataset
+All species records (`Creta_orophila` and target-group surveys) and climate predictors in this guide belong to the **virtual (simulated)** Crete Virtual Flora built on 250 m Crete topography (`EPSG:2100`, Greek Grid). They are not real Cretan endemic plants.
+
+**Crete elevation data**
+
+produced using Copernicus WorldDEM™-90 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved.
+
+The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM™-90.
+
+GPL-3 covers the package code. The Copernicus licence governs the elevation data and their derivatives. If you grant others the right to distribute the original or modified data or communicate them to the public, you must bind them to Article 6(a)–(d), including the applicable source and liability notices and the prohibition on implying official endorsement.
+:::
+
+Once occurrences are cleaned and pseudo-absences sit inside a realistic accessible area **M**, four modelling decisions determine whether an Ensemble of Small Models (ESM) is trustworthy: (1) keeping non-collinear predictors, (2) partitioning records without spatial leakage, (3) combining compatible learners on a well-defined probability or favourability scale, and (4) verifying both statistical significance against matched null models and ecological realism via exact Shapley explanations.
+
+## 1. Prepare data, screen collinearity, and build spatial folds
+
+We load Crete's predictors, clean *Creta_orophila* records, build an effort-weighted target-group dataset inside `hybrid_eoo`, and run two predictor-screening options in `esm_select_predictors()`:
+
+- **`method = "vif_only"`:** Pairwise correlation pruning (`|r| < 0.70`) and stepwise Variance Inflation Factor filtering (`VIF < 2.5`) guided by an explicit ecological `preference_order` following the [`collinear`](https://blasbenito.github.io/collinear/) workflow (Benito, 2023; Dormann et al., 2013; Naimi, 2023, `usdm`). A strict `VIF < 2.5` threshold keeps multicollinearity well below levels that destabilise regression coefficients or variable importance ([Benito, 2023, Variance Inflation Factor guide](https://www.blasbenito.com/2023/11/05/variance-inflation-factor/)).
+- **`method = "enet_rf_consensus"`:** Two-learner elastic-net + `ranger` permutation-importance consensus ranking (conceptually adapted from Adde et al., 2023).
+
+```{r}
+library(fastesm)
+library(esmverse)
+library(fastrelief)
+library(terra)
+library(sf)
+
+env <- crete_load_env(include_relief = TRUE)
+data("crete_focal_raw", package = "esmverse")
+data("crete_target_group", package = "esmverse")
+data("crete_boundary", package = "esmverse")
+
+occ_clean <- esm_clean_occurrences(
+  crete_focal_raw, env$current,
+  thin_dist_m = 2000, seed = 101L
+)
+m_hybrid <- esm_accessible_area(
+  occ_clean$data, env$current,
+  method = "hybrid_eoo", study_mask = crete_boundary
+)
+effort_kde <- esm_kde_bias(
+  crete_target_group[, c("x", "y")], env$current,
+  bandwidth_m = 12000, method = "grid_fast", n_threads = 2L
+)
+pa_data <- esm_sample_pseudoabs(
+  occ_clean$data, env$current,
+  accessible_area = m_hybrid,
+  method = "target_group",
+  target_weights = effort_kde,
+  pa_ratio = 5, n_replicates = 2L, seed = 202L
+)
+```
+
+With `pa_data` assembled, screen candidate predictors under both strict VIF filtering (`vif_only`) and elastic-net + RF consensus ranking (`enet_rf_consensus`):
+
+```{r}
+pref_order <- c(
+  "temp", "aridity", "prec", "slope",
+  "northness", "soil_ph", "temp_warm", "dist_road"
+)
+vs_vif <- esm_select_predictors(
+  pa_data,
+  vars = setdiff(names(env$current), "dist_road"),
+  method = "vif_only",
+  cor_max = 0.70, vif_max = 2.5,
+  preference_order = pref_order
+)
+vs_cons <- esm_select_predictors(
+  pa_data,
+  vars = setdiff(names(env$current), "dist_road"),
+  method = "enet_rf_consensus",
+  cor_max = 0.70, consensus_max_vars = 4L,
+  num_trees = 150L, seed = 301L
+)
+
+vars_sel <- vs_vif$selected_vars
+vars_sel
+```
+
+```{r}
+#| echo: false
+#| results: asis
+tbl_vs <- data.frame(
+  `Slot / Call` = c("`vs_vif$selected_vars`", "`vs_vif$vif_table`", "`vs_cons$selected_vars`", "`vs_cons$consensus_scores`"),
+  `Type & size` = c(
+    sprintf("character (%d predictors)", length(vs_vif$selected_vars)),
+    sprintf("data.frame (%d retained rows)", nrow(vs_vif$vif_table)),
+    sprintf("character (%d predictors)", length(vs_cons$selected_vars)),
+    sprintf("data.frame (%d ranked predictors)", nrow(vs_cons$consensus_scores))
+  ),
+  `Description` = c(
+    paste("Predictors kept after collinearity and VIF < 2.5 filtering:", paste(vs_vif$selected_vars, collapse = ", ")),
+    "Final Variance Inflation Factors confirming every retained predictor sits strictly below 2.5.",
+    paste("Top consensus predictors selected by elastic-net + RF ranking:", paste(vs_cons$selected_vars, collapse = ", ")),
+    "Combined regularised elastic-net and permutation-importance scores per candidate."
+  ),
+  check.names = FALSE
+)
+cat(paste(knitr::kable(tbl_vs, format = "pipe"), collapse = "\n"), "\n")
+```
+
+Inspecting `vs_vif$vif_table` directly confirms the exact VIF score of each retained Crete predictor:
+
+```{r}
+#| echo: false
+#| results: asis
+vt <- vs_vif$vif_table[, c("variable", "type", "vif", "status")]
+vt$vif <- round(vt$vif, 3)
+cat(paste(knitr::kable(vt, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+Next, we compare three spatial and environmental cross-validation partitions from `esm_make_folds()`:
+
+- **`spatial_block`:** Checkerboard geographic blocks holding out entire sub-regions (Valavi et al., 2019).
+- **`knndm`:** *k*-fold Nearest-Neighbour Distance Matching aligning train-to-test spatial distances with the target prediction landscape (Linnenbrink et al., 2024).
+- **`env_block`:** Multivariate k-means clustering in climate space testing transferability across climatic regimes.
+
+```{r}
+pred_pts <- terra::crds(env$current[[1]], na.rm = TRUE)
+pred_sample <- pred_pts[seq(1, nrow(pred_pts), length.out = 500L), ]
+
+folds_sb <- esm_make_folds(
+  pa_data, method = "spatial_block", k = 4L, seed = 302L
+)
+folds_knndm <- esm_make_folds(
+  pa_data, method = "knndm", k = 4L,
+  pred_coords = pred_sample, seed = 303L
+)
+folds_env <- esm_make_folds(
+  pa_data, method = "env_block", k = 4L,
+  env_vars = vars_sel, seed = 304L
+)
+```
+
+::: {.panel-tabset}
+
+### Spatial blocks (`spatial_block`)
+
+```{r}
+#| label: map-folds-sb
+#| code-fold: true
+#| code-summary: "Show spatial_block fold map code"
+#| fig.width: 7.8
+#| fig.height: 4.2
+#| fig.cap: "Presence fold assignments on 250 m SwissTopo/Imhof Crete relief under four-fold spatial_block cross-validation."
+#| fig-alt: "Relief map of Crete showing Creta_orophila presences partitioned into four spatially contiguous checkerboard folds."
+library(ggplot2)
+rel_crete <- biodiv_relief(
+  env$relief,
+  relief_style = "hypso_swiss",
+  sea_style = "coastal",
+  z_factor = 3.2,
+  shade_k = c(0.24, 0.92),
+  local_relief_radius_m = 3000,
+  n_threads = 2L
+)
+e_crete <- as.vector(terra::ext(env$relief))
+
+plot_folds <- function(fl_obj, label_txt) {
+  calib_mat <- fl_obj$calib_list[[1L]]
+  fold_id <- apply(!calib_mat, 1L, function(v) {
+    w <- which(v)
+    if (length(w)) w[1L] else NA_integer_
+  })
+  pr_df <- data.frame(
+    x = pa_data$coords$x[pa_data$y == 1L],
+    y = pa_data$coords$y[pa_data$y == 1L],
+    fold = factor(paste("Fold", fold_id[pa_data$y == 1L]))
+  )
+  mp <- biodiv_map_continuous(
+    env$current[["temp"]],
+    relief = rel_crete,
+    boundary = crete_boundary,
+    overlay_alpha = 0,
+    legend_title = NULL,
+    frame_locked_colorbar = FALSE,
+    scalebar = TRUE,
+    north_arrow = TRUE,
+    font_family = "Palatino Linotype",
+    n_threads = 2L
+  )
+  fold_cols <- c("#1D5B53", "#B85D19", "#2B5F8A", "#762A83")
+  mp$plot +
+    guides(colour = "none") +
+    geom_point(
+      data = pr_df, aes(x = x, y = y, fill = fold),
+      shape = 21, colour = "white", size = 3.3, stroke = 0.45
+    ) +
+    scale_fill_manual(
+      values = fold_cols, name = "Held-out fold"
+    ) +
+    coord_sf(
+      xlim = c(e_crete[1], e_crete[2]),
+      ylim = c(e_crete[3], e_crete[4]),
+      crs = st_crs(crete_boundary), expand = FALSE
+    ) +
+    theme(
+      legend.position = "bottom",
+      legend.title = element_text(
+        family = "Palatino Linotype", face = "bold", size = 10.2
+      ),
+      legend.text = element_text(
+        family = "Palatino Linotype", size = 9.6
+      )
+    ) +
+    annotate(
+      "label", x = 714000, y = 3951500, label = label_txt,
+      hjust = 1, vjust = 1, family = "Palatino Linotype",
+      fontface = "bold", size = 3.3,
+      fill = scales::alpha("white", 0.92),
+      colour = "#12201E", linewidth = 0.3
+    )
+}
+plot_folds(folds_sb, "spatial_block (k = 4)")
+```
+
+### Nearest-neighbour matching (`knndm`)
+
+```{r}
+#| label: map-folds-knndm
+#| code-fold: true
+#| code-summary: "Show knndm fold map code"
+#| fig.width: 7.8
+#| fig.height: 4.2
+#| fig.cap: "Presence fold assignments on Crete under kNNDM cross-validation (Linnenbrink et al., 2024)."
+#| fig-alt: "Relief map of Crete showing presence fold assignments created by nearest-neighbour distance matching cross-validation."
+plot_folds(folds_knndm, "knndm (k = 4, matched to Crete grid)")
+```
+
+### Environmental blocks (`env_block`)
+
+```{r}
+#| label: map-folds-env
+#| code-fold: true
+#| code-summary: "Show env_block fold map code"
+#| fig.width: 7.8
+#| fig.height: 4.2
+#| fig.cap: "Presence fold assignments on Crete under environmental k-means blocking (env_block)."
+#| fig-alt: "Relief map of Crete showing presence fold assignments grouped by multivariate environmental k-means clusters."
+plot_folds(folds_env, "env_block (k = 4, climate k-means)")
+```
+
+:::
+
+## 2. Fit multi-algorithm ESMs, consensus, and Real's favourability
+
+We use the same folds for `rf`, `firth_glm`, `gam` and `maxnet` and pool the out-of-fold predictions to calculate `AUC`, `AUC_PR` and `MaxTSS`. The consensus weights and the optimised threshold reuse these predictions. An independent assessment of these choices requires an outer validation split.
+
+The presence-only indices describe how consistently the predicted-to-expected (P:E) ratio increases with suitability. Here `sfbi_method = "kde"` uses a reflected density-ratio proxy (`kde_pe_proxy`). The GAM smoother of Liu et al. (2025) uses `sfbi_method = "gam"`. Neither rank correlation establishes absolute probability calibration. We also calculate partial ROC (`esm_proc()`, Peterson et al., 2008, Arias-Giraldo & Cobos, 2024).
+
+```{r}
+multi_fit <- esm_fit_multi(
+  pa_data,
+  algorithms = c("rf", "firth_glm", "gam", "maxnet"),
+  vars = vars_sel,
+  folds = folds_sb,
+  num_trees = 160L,
+  cv_num_trees = 80L,
+  weighting = "somers_d",
+  n_threads = 2L,
+  seed = 305L
+)
+
+consensus <- esm_ensemble(
+  multi_fit,
+  method = "weighted_mean",
+  weighting = "somers_d"
+)
+```
+
+Compare individual learners against the weighted consensus and score pooled out-of-fold accuracy and Partial ROC:
+
+```{r}
+comp_res <- esm_compare_algorithms(
+  multi_fit,
+  consensus_methods = "weighted_mean",
+  ensemble_args = list(weighting = "somers_d"),
+  sfbi_method = "kde",
+  plot = FALSE
+)
+eval_ens <- esm_evaluate(consensus, sfbi_method = "kde")
+proc_res <- esm_proc(
+  bg_pred = consensus$oof_ens[pa_data$y == 0L],
+  test_pred = consensus$oof_ens[pa_data$y == 1L],
+  omission_E = 0.05,
+  n_iter = 200L,
+  seed = 306L,
+  eval_scope = "oof_cv"
+)
+```
+
+```{r}
+#| echo: false
+#| results: asis
+tbl_alg <- comp_res$table[, c("model", "AUC", "Somers_D", "MaxTSS", "CBI", "SFBI", "Brier", "mean_rank")]
+for (col_nm in c("AUC", "Somers_D", "MaxTSS", "CBI", "SFBI", "Brier")) {
+  tbl_alg[[col_nm]] <- round(tbl_alg[[col_nm]], 3)
+}
+tbl_alg$mean_rank <- round(tbl_alg$mean_rank, 2)
+cat(paste(knitr::kable(tbl_alg, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+Inside any individual ESM fit, `$pair_weights` records every bivariate pair's out-of-fold score and ensemble weight (shown below for `multi_fit$fits$rf$pair_weights`):
+
+```{r}
+#| echo: false
+#| results: asis
+pw <- multi_fit$fits$rf$pair_weights
+for (cn in names(pw)) if (is.numeric(pw[[cn]])) pw[[cn]] <- round(pw[[cn]], 3)
+cat(paste(knitr::kable(pw, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+::: {.callout-tip}
+## What Real et al. (2006) environmental favourability means
+Raw unweighted logistic probabilities ($p$) combine two separate quantities: **(1) local environmental suitability** and **(2) the model's effective training prior ($\pi$)**, which depends on both sample prevalence ($n_1 / (n_1 + n_0)$) and any case weighting or downsampling applied during fitting. Under an unweighted binomial model (`class_balance = "none"`), adding more pseudo-absences lowers $\pi$ (for example from $37 / 222 = 0.167$ at 5:1 PA ratio to $37 / 1{,}037 = 0.036$ at 1,000 PAs), pulling the overall calibration baseline downward even though the mountain climate did not change.
+
+**Real et al. (2006) environmental favourability ($F$)** removes that effective training prior a posteriori:
+$$F = \frac{p / (1 - p)}{\pi / (1 - \pi) + p / (1 - p)}$$
+where $\pi$ is the model's recorded **effective training prior** (not merely raw sample prevalence when case weights or downsampling are used).
+
+Read $F$ in three rules (Real et al., 2006; Marchetto et al., 2023):
+
+- **$F$ is not an occupancy probability:** it is a fuzzy-set favourability score on `[0, 1]` expressing whether local odds exceed the model's baseline prior ($\pi$).
+- **$F = 0.50$ marks the neutral balance point** where predicted probability equals the effective training prior ($\pi$): values **$F > 0.50$** indicate conditions *more favourable* than baseline and **$F < 0.50$** *less favourable* than baseline.
+- **Sampling weights, effective prior, and calibration are separate:** when training classes are balanced via `class_balance = "downsampled"` or `"equal_weight"` (the default in `esm_fit_multi()`), the effective training prior is already $\pi = 0.500$, so the formula yields **$F = p$ identically** for every observation. Only when a logistic learner is fitted *unweighted* (`class_balance = "none"`, where $\pi = n_1 / (n_1 + n_0) < 0.50$) does favourability strictly lift probabilities ($F > p$) onto the prevalence-independent 0.50 neutral scale.
+
+Because `esm_favourability()` requires one well-defined effective prior (refusing to mix learners with incompatible scales), we compare `multi_fit$fits$firth_glm` (default balanced weights, $\pi = 0.500$) directly against an unweighted `firth_glm` fit (`class_balance = "none"`, $\pi = 0.167$) below:
+:::
+
+```{r}
+fit_firth_unw <- esm_fit(
+  pa_data,
+  vars = vars_sel,
+  folds = folds_sb,
+  algorithm = "firth_glm",
+  class_balance = "none",
+  weighting = "somers_d",
+  n_threads = 1L,
+  seed = 305L
+)
+
+fav_bal <- esm_favourability(
+  p = multi_fit$fits$firth_glm$oof_ens,
+  fit = multi_fit$fits$firth_glm,
+  details = TRUE
+)
+fav_unw <- esm_favourability(
+  p = fit_firth_unw$oof_ens,
+  fit = fit_firth_unw,
+  details = TRUE
+)
+
+data.frame(
+  firth_glm_mode = c(
+    "balanced (default)",
+    "unweighted (class_balance = 'none')"
+  ),
+  effective_prior = round(
+    c(fav_bal$effective_prior, fav_unw$effective_prior), 3
+  ),
+  raw_prob_median = round(
+    c(
+      median(multi_fit$fits$firth_glm$oof_ens),
+      median(fit_firth_unw$oof_ens)
+    ),
+    3
+  ),
+  favourability_median = round(
+    c(median(fav_bal$favourability), median(fav_unw$favourability)), 3
+  ),
+  check.names = FALSE
+)
+c(
+  proc_auc_ratio = round(proc_res$mean_ratio, 3),
+  proc_p_value = round(proc_res$p_value, 4)
+)
+```
+
+## 3. Matched spatial null tests (crediting every null family)
+
+High `AUC` on a small sample can arise from spatial clustering alone. `esm_null_test()` runs refitted null models using the exact same learner, predictors, and cross-validation folds as the observed model (`obs_fit = multi_fit$fits$rf`) across eight distinct null generators:
+
+```{r}
+#| echo: false
+#| results: asis
+tbl_null_dev <- data.frame(
+  `Null method` = c(
+    "`random`", "`shift_rotate`", "`torus`", "`bias_matched`",
+    "`distance_matched`", "`visited_sites`", "`msr`", "`nlm_variogram`"
+  ),
+  `What it preserves` = c(
+    "Presence count inside M (no spatial structure).",
+    "Exact rigid inter-point geometry and predictor covariance via random rotation and shift.",
+    "Periodic 2D spatial pattern wrapped on a raster torus.",
+    "Observed survey-effort sampling surface (`bias_surface`).",
+    "Empirical nearest-neighbour and pairwise distance distributions inside M.",
+    "Exact visited target-group sites (`SDMPlay` Type 1 design).",
+    "Fixed locations and responses while generating spatially coherent surrogate predictors.",
+    "Fixed locations and responses with variogram-matched neutral environmental landscapes."
+  ),
+  `Primary methodological credit` = c(
+    "Raes & ter Steege (2007); Bohl et al. (2019); Kass et al. (2021)",
+    "Ridder et al. (2024)",
+    "Lotwick & Silverman (1982); Harms et al. (2001)",
+    "Phillips et al. (2009); Barber et al. (2022)",
+    "Osborne et al. (2022)",
+    "Guillaumot et al. (2021, `SDMPlay`); Merckx et al. (2011); Phillips et al. (2009)",
+    "Wagner & Dray (2015)",
+    "Beale et al. (2008); Fourcade et al. (2018)"
+  ),
+  check.names = FALSE
+)
+cat(paste(knitr::kable(tbl_null_dev, format = "pipe"), collapse = "\n"), "\n")
+```
+
+Below we test the observed bivariate Random Forest ESM against 19 matched `bias_matched` null refits weighted by the exact same survey-effort KDE surface (use 99 to 999 replicates in published studies):
+
+```{r}
+null_rf <- esm_null_test(
+  dataset = pa_data,
+  obs_fit = multi_fit$fits$rf,
+  method = "bias_matched",
+  env_raster = env$current[[vars_sel]],
+  bias_surface = effort_kde,
+  n_rep = 19L,
+  compute_or10 = FALSE,
+  oof_only = TRUE,
+  n_workers = 1L,
+  seed = 308L
+)
+```
+
+```{r}
+#| echo: false
+#| results: asis
+keep_m <- c("AUC", "AUC_PR", "MaxTSS", "CBI")
+ns <- null_rf$summary[null_rf$summary$metric %in% keep_m,
+                      c("metric", "observed", "null_mean", "null_sd", "z_score", "p_value")]
+for (cn in c("observed", "null_mean", "null_sd", "z_score", "p_value")) ns[[cn]] <- round(ns[[cn]], 3)
+cat(paste(knitr::kable(ns, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+## 4. Exact closed-form Shapley beeswarm, spatial maps, and climate-shift attribution
+
+Because an ESM sums weighted bivariate sub-models, `esm_shapley()` computes **exact closed-form interventional Shapley values** with zero Monte Carlo sampling noise across all supported learners (Shapley, 1953; Lundberg & Lee, 2017; Janzing et al., 2020; Chen et al., 2020). Every cell's suitability decomposes cleanly into `baseline + sum(Shapley contributions)`. We pair a **horizontal beeswarm summary** across Crete with **vertical spatial Shapley maps** and a climate-shift attribution (`esm_explain_shift()`) showing *which* variable drives projected suitability change between baseline and `gcm2_ssp585`.
+
+```{r}
+cur_df <- as.data.frame(
+  env$current[[vars_sel]], xy = TRUE, na.rm = TRUE
+)
+fut_df <- as.data.frame(
+  env$scenarios$gcm2_ssp585[[vars_sel]], xy = TRUE, na.rm = TRUE
+)
+
+bg_idx <- seq(1, nrow(cur_df), length.out = 250L)
+eval_idx <- seq(1, nrow(cur_df), by = 18L)
+
+shap_crete <- esm_shapley(
+  multi_fit$fits$rf,
+  background = cur_df[bg_idx, vars_sel],
+  newdata = cur_df[eval_idx, vars_sel],
+  n_threads = 2L
+)
+
+shap_full <- esm_shapley(
+  multi_fit$fits$rf,
+  background = cur_df[bg_idx, vars_sel],
+  newdata = cur_df[, vars_sel],
+  n_threads = 2L
+)
+```
+
+Next, decompose projected mountain-belt suitability change under `gcm2_ssp585` (`esm_explain_shift()`) and compute local marginal curves (`esm_ale()`):
+
+```{r}
+mtn_idx <- which(cur_df$temp < 14.0)
+shift_attr <- esm_explain_shift(
+  multi_fit$fits$rf,
+  present_env = cur_df[mtn_idx, vars_sel],
+  future_env = fut_df[mtn_idx, vars_sel],
+  background = cur_df[bg_idx, vars_sel],
+  n_threads = 2L
+)
+
+ale_temp <- esm_ale(
+  multi_fit$fits$rf,
+  background = cur_df[bg_idx, vars_sel],
+  vars = vars_sel,
+  n_bins = 15L,
+  n_threads = 2L
+)
+```
+
+```{r}
+#| echo: false
+#| results: asis
+tbl_exp <- data.frame(
+  `Slot / Call` = c(
+    "`shap_crete$baseline`", "`shap_crete$shapley`",
+    "`shap_crete$global_importance`", "`shift_attr$delta_shapley`", "`ale_temp$effects`"
+  ),
+  `Type & size` = c(
+    sprintf("numeric scalar (%.3f)", shap_crete$baseline),
+    sprintf("numeric matrix (%d cells x %d vars)", nrow(shap_crete$shapley), ncol(shap_crete$shapley)),
+    sprintf("data.frame (%d predictors)", nrow(shap_crete$global_importance)),
+    sprintf("numeric matrix (%d cells x %d vars)", nrow(shift_attr$delta_shapley), ncol(shift_attr$delta_shapley)),
+    sprintf("named list (%d predictors, %d quantile bins)", length(ale_temp$effects), length(ale_temp$effects[[1L]]$bin_count))
+  ),
+  `Description` = c(
+    "Mean background suitability across Crete; the neutral starting point for every cell.",
+    "Exact signed push of each predictor on each evaluated cell.",
+    "Global importance ranking by mean absolute Shapley contribution.",
+    "Exact per-variable contribution to projected suitability change under `gcm2_ssp585`.",
+    "Centred Accumulated Local Effects showing non-linear marginal curves without extrapolation artefacts."
+  ),
+  check.names = FALSE
+)
+cat(paste(knitr::kable(tbl_exp, format = "pipe"), collapse = "\n"), "\n")
+```
+
+Actual global Shapley importance (`shap_crete$global_importance`) ranked across Crete's predictors (note that Crete's `aridity` layer follows the UNEP $P/\text{PET}$ moisture-index convention where **higher values indicate moister mountain climates**, opposite to the synthetic dryness index in the quickstart vignette):
+
+```{r}
+#| echo: false
+#| results: asis
+gi <- shap_crete$global_importance
+for (cn in names(gi)) if (is.numeric(gi[[cn]])) gi[[cn]] <- round(gi[[cn]], 4)
+cat(paste(knitr::kable(gi, format = "pipe", row.names = FALSE), collapse = "\n"), "\n")
+```
+
+::: {.panel-tabset}
+
+### Beeswarm Shapley summary
+
+```{r}
+#| label: plot-shapley-beeswarm
+#| code-fold: true
+#| code-summary: "Show beeswarm Shapley code"
+#| dev: svglite
+#| fig.width: 8.2
+#| fig.height: 4.6
+#| fig.cap: "Exact closed-form Shapley beeswarm across 500 evenly spaced Crete cells for virtual Creta_orophila, ordered by mean absolute contribution and coloured by scaled predictor value (note: Crete aridity is a UNEP P/PET moisture index where higher values are moister)."
+#| fig-alt: "Beeswarm plot of exact Shapley contributions across 500 Crete cells showing cool temperatures and high UNEP P/PET moisture index lifting predicted suitability for virtual Creta_orophila."
+imp_ord <- sort(colMeans(abs(shap_crete$shapley)))
+eval_env <- cur_df[eval_idx, names(imp_ord), drop = FALSE]
+bees <- data.frame(
+  predictor = factor(
+    rep(names(imp_ord), each = nrow(eval_env)),
+    levels = names(imp_ord)
+  ),
+  shapley = as.vector(shap_crete$shapley[, names(imp_ord)]),
+  scaled_val = as.vector(apply(eval_env, 2L, rank)) / nrow(eval_env)
+)
+
+ggplot(bees, aes(x = shapley, y = predictor, fill = scaled_val)) +
+  geom_vline(
+    xintercept = 0, colour = "#4A5E5A",
+    linetype = "dashed", linewidth = 0.55
+  ) +
+  geom_point(
+    position = position_jitter(width = 0, height = 0.24, seed = 309),
+    shape = 21, colour = "white", stroke = 0.22,
+    size = 2.1, alpha = 0.90
+  ) +
+  scale_fill_gradientn(
+    colours = c("#2166AC", "#E5E2D9", "#9E1B32"),
+    limits = c(0, 1),
+    breaks = c(0, 0.5, 1),
+    labels = c("Low", "Mid", "High"),
+    guide = guide_colorbar(
+      title.position = "top", title.hjust = 0.5,
+      barheight = grid::unit(4.0, "mm"),
+      frame.colour = "#334155", frame.linewidth = 0.4,
+      ticks.colour = "#334155",
+      theme = theme(
+        legend.key.width = grid::unit(1, "null"),
+        legend.margin = ggplot2::margin(0, 0, 0, 0)
+      )
+    )
+  ) +
+  labs(
+    x = "Exact Shapley contribution (relative to landscape baseline)",
+    y = NULL,
+    fill = "Local predictor value"
+  ) +
+  theme_minimal(base_size = 12.2, base_family = "Palatino Linotype") +
+  theme(
+    plot.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    legend.position = "bottom",
+    legend.title = element_text(hjust = 0.5, face = "bold"),
+    plot.margin = ggplot2::margin(8, 16, 8, 8)
+  )
+```
+
+### Spatial Shapley maps across Crete
+
+```{r}
+#| label: map-shapley-spatial
+#| code-fold: true
+#| code-summary: "Show spatial Shapley map code"
+#| fig.width: 7.8
+#| fig.height: 7.9
+#| fig.cap: "Spatial distribution of exact Shapley contributions across Crete over 250 m SwissTopo/Imhof relief for the top two drivers of virtual Creta_orophila: (a) mean annual temperature and (b) second-ranked predictor."
+#| fig-alt: "Two-panel Crete relief map displaying positive and negative spatial Shapley contributions of the two highest-ranked climatic drivers."
+library(patchwork)
+
+top2 <- rev(names(imp_ord))[1:2]
+build_shap_raster <- function(var_name) {
+  r_out <- terra::rast(env$current[[1]])
+  terra::values(r_out) <- NA_real_
+  cells_id <- terra::cellFromXY(r_out, as.matrix(cur_df[, c("x", "y")]))
+  r_out[cells_id] <- shap_full$shapley[, var_name]
+  r_out
+}
+
+r_sh1 <- build_shap_raster(top2[1])
+r_sh2 <- build_shap_raster(top2[2])
+lim_s1 <- ceiling(max(abs(terra::minmax(r_sh1)), na.rm = TRUE) * 20) / 20
+lim_s2 <- ceiling(max(abs(terra::minmax(r_sh2)), na.rm = TRUE) * 20) / 20
+div_pal <- c("#2166AC", "#5A9AC6", "#DDD9CE", "#E07A5F", "#9E1B32")
+lbl_s1 <- sprintf("(a) %s Shapley contribution", top2[1])
+lbl_s2 <- sprintf("(b) %s Shapley contribution", top2[2])
+
+p_s1 <- biodiv_map_continuous(
+  r_sh1,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = div_pal,
+  limits = c(-lim_s1, lim_s1),
+  breaks = round(seq(-lim_s1, lim_s1, length.out = 5L), 2),
+  overlay_alpha = 0.66,
+  legend_title = sprintf("Shapley contribution of %s", top2[1]),
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)$plot +
+  annotate(
+    "label", x = 714000, y = 3951500, label = lbl_s1,
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+p_s2 <- biodiv_map_continuous(
+  r_sh2,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = div_pal,
+  limits = c(-lim_s2, lim_s2),
+  breaks = round(seq(-lim_s2, lim_s2, length.out = 5L), 2),
+  overlay_alpha = 0.66,
+  legend_title = sprintf("Shapley contribution of %s", top2[2]),
+  scalebar = FALSE,
+  north_arrow = FALSE,
+  font_family = "Palatino Linotype",
+  n_threads = 2L
+)$plot +
+  annotate(
+    "label", x = 714000, y = 3951500, label = lbl_s2,
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+p_s1 / p_s2
+```
+
+### Climate-shift attribution (`gcm2_ssp585`)
+
+```{r}
+#| label: plot-shift-attribution
+#| code-fold: true
+#| code-summary: "Show shift attribution plot code"
+#| dev: svglite
+#| fig.width: 8.2
+#| fig.height: 4.3
+#| fig.cap: "Mean signed contribution (dot) and interquartile range (bar) of each predictor to projected suitability change between Current climate and GCM2 SSP585 across Crete's cool mountain belt (mean annual temperature < 14 deg C) from esm_explain_shift()."
+#| fig-alt: "Dot-range chart of predictor contributions to future suitability loss across Crete's mountain belt under GCM2 SSP585."
+delta_df <- data.frame(
+  predictor = colnames(shift_attr$delta_shapley),
+  mean_delta = colMeans(shift_attr$delta_shapley, na.rm = TRUE),
+  q25 = apply(
+    shift_attr$delta_shapley, 2L,
+    stats::quantile, probs = 0.25, na.rm = TRUE
+  ),
+  q75 = apply(
+    shift_attr$delta_shapley, 2L,
+    stats::quantile, probs = 0.75, na.rm = TRUE
+  )
+)
+delta_df <- delta_df[order(delta_df$mean_delta), ]
+delta_df$y_idx <- seq_len(nrow(delta_df))
+delta_df$predictor <- factor(
+  delta_df$predictor, levels = delta_df$predictor
+)
+zebra_sh <- delta_df[delta_df$y_idx %% 2L == 1L, ]
+
+delta_df$lbl <- ifelse(
+  abs(delta_df$mean_delta) < 0.005,
+  "0.00",
+  sprintf("%+.2f", delta_df$mean_delta)
+)
+
+ggplot(delta_df, aes(y = predictor)) +
+  geom_rect(
+    data = zebra_sh,
+    aes(
+      xmin = -Inf, xmax = Inf,
+      ymin = y_idx - 0.45, ymax = y_idx + 0.45
+    ),
+    inherit.aes = FALSE, fill = "#F6F5F0"
+  ) +
+  geom_vline(
+    xintercept = 0, linetype = "dashed",
+    colour = "#5A6B78", linewidth = 0.55
+  ) +
+  geom_segment(
+    aes(x = q25, xend = q75, yend = predictor),
+    colour = "#1D5B53", linewidth = 2.0, alpha = 0.85
+  ) +
+  geom_point(
+    aes(x = mean_delta), shape = 21, size = 4.2,
+    fill = "#B85D19", colour = "white", stroke = 0.7
+  ) +
+  geom_text(
+    aes(x = mean_delta, label = lbl),
+    vjust = -1.1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.2, colour = "#12201E"
+  ) +
+  scale_x_continuous(expand = expansion(mult = c(0.14, 0.14))) +
+  labs(
+    x = "Suitability shift contribution across mountain belt (mean & IQR)",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 12.2, base_family = "Palatino Linotype") +
+  theme(
+    plot.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    plot.margin = ggplot2::margin(10, 14, 8, 8)
+  )
+```
+
+:::
+
+## References
+
+- Adde, A., Rey, P.-L., Fopp, F., Petitpierre, B., Schweiger, A. K., Broennimann, O., Lehmann, A., Zimmermann, N. E., Altermatt, F., Pellissier, L., & Guisan, A. (2023). Too many candidates: Embedded covariate selection procedure for species distribution modelling with the covsel R package. *Ecological Informatics*, 75, 102080. https://doi.org/10.1016/j.ecoinf.2023.102080
+- Arias-Giraldo, L. F., & Cobos, M. E. (2024). enmpa: An R package for ecological niche modeling using presence-absence data and generalized linear models. *Biodiversity Informatics*, 18, 28-42. https://doi.org/10.17161/bi.v18i.21742
+- Barber, R. A., Ball, S. G., Morris, R. K. A., & Gilbert, F. (2022). Target-group backgrounds prove effective at correcting sampling bias in Maxent models. *Diversity and Distributions*, 28(1), 128-141. https://doi.org/10.1111/ddi.13442
+- Beale, C. M., Lennon, J. J., & Gimona, A. (2008). Opening the climate envelope reveals no macroscale associations with climate in European birds. *Proceedings of the National Academy of Sciences*, 105(39), 14908-14912. https://doi.org/10.1073/pnas.0803506105
+- Benito, B. (2023). *BlasBenito/collinear: CRAN release v1.0.1*. Zenodo. https://doi.org/10.5281/zenodo.10039489
+- Bohl, C. L., Kass, J. M., & Anderson, R. P. (2019). A new null model approach to quantify performance and significance for ecological niche models of species distributions. *Journal of Biogeography*, 46(6), 1101-1111. https://doi.org/10.1111/jbi.13573
+- Chen, H., Janizek, J. D., Lundberg, S., & Lee, S.-I. (2020). True to the model or true to the data? *arXiv preprint*, arXiv:2006.16234. https://doi.org/10.48550/arXiv.2006.16234
+- Dormann, C. F., Elith, J., Bacher, S., Buchmann, C., Carl, G., Carré, G., Marquéz, J. R. G., Gruber, B., Lafourcade, B., Leitão, P. J., Münkemüller, T., McClean, C., Osborne, P. E., Reineking, B., Schröder, B., Skidmore, A. K., Zurell, D., & Lautenbach, S. (2013). Collinearity: a review of methods to deal with it and a simulation study evaluating their performance. *Ecography*, 36(1), 27-46. https://doi.org/10.1111/j.1600-0587.2012.07348.x
+- Fourcade, Y., Besnard, A. G., & Secondi, J. (2018). Paintings predict the distribution of species, or the challenge of selecting environmental predictors and evaluation statistics. *Global Ecology and Biogeography*, 27(2), 245-256. https://doi.org/10.1111/geb.12684
+- Guillaumot, C., Martin, A., Eléaume, M., Danis, B., & Saucède, T. (2021). *SDMPlay: Species Distribution Modelling Playground*. CRAN R package. https://CRAN.R-project.org/package=SDMPlay
+- Harms, K. E., Condit, R., Hubbell, S. P., & Foster, R. B. (2001). Habitat associations of trees and shrubs in a 50-ha neotropical forest plot. *Journal of Ecology*, 89(6), 947-959. https://doi.org/10.1111/j.1365-2745.2001.00615.x
+- Janzing, D., Minorics, L., & Bloebaum, P. (2020). Feature relevance quantification in explainable AI: A causal problem. *Proceedings of Machine Learning Research*, 108, 2907-2916. https://proceedings.mlr.press/v108/janzing20a.html
+- Kass, J. M., Muscarella, R., Galante, P. J., Bohl, C. L., Pinilla-Buitrago, G. E., Boria, R. A., Soley-Guardia, M., & Anderson, R. P. (2021). ENMeval 2.0: Redesigned for customizable and reproducible modeling of species' niches and distributions. *Methods in Ecology and Evolution*, 12(9), 1602-1608. https://doi.org/10.1111/2041-210X.13628
+- Linnenbrink, J., Milà, C., Ludwig, M., & Meyer, H. (2024). kNNDM CV: k-fold nearest-neighbour distance matching cross-validation for map accuracy estimation. *Geoscientific Model Development*, 17(15), 5897-5912. https://doi.org/10.5194/gmd-17-5897-2024
+- Liu, C., Newell, G., White, M., & Machunter, J. (2025). Improving the estimation of the Boyce index using statistical smoothing methods for evaluating species distribution models with presence-only data. *Ecography*, 2025(1), e07218. https://doi.org/10.1111/ecog.07218
+- Lotwick, H. W., & Silverman, B. W. (1982). Methods for analysing spatial processes of several types of points. *Journal of the Royal Statistical Society Series B: Statistical Methodology*, 44(3), 406-413. https://doi.org/10.1111/j.2517-6161.1982.tb01221.x
+- Lundberg, S. M., & Lee, S.-I. (2017). A unified approach to interpreting model predictions. *Advances in Neural Information Processing Systems*, 30, 4765-4774.
+- Marchetto, E., Da Re, D., Tordoni, E., Bazzichetto, M., Zannini, P., Celebrin, S., Chieffallo, L., Malavasi, M., & Rocchini, D. (2023). Testing the effect of sample prevalence and sampling methods on probability- and favourability-based SDMs. *Ecological Modelling*, 477, 110248. https://doi.org/10.1016/j.ecolmodel.2022.110248
+- Merckx, B., Steyaert, M., Vanreusel, A., Vincx, M., & Vanaverbeke, J. (2011). Null models reveal preferential sampling, spatial autocorrelation and overfitting in habitat suitability modelling. *Ecological Modelling*, 222(3), 588-597. https://doi.org/10.1016/j.ecolmodel.2010.11.016
+- Naimi, B. (2023). *usdm: Uncertainty Analysis for Species Distribution Models*. R package version 2.1-7. https://doi.org/10.32614/CRAN.package.usdm
+- Osborne, O. G., Fell, H. G., Atkins, H., van Tol, J., Phillips, D., Herrera-Alsina, L., Mynard, P., Bocedi, G., Gubry-Rangin, C., Lancaster, L. T., Creer, S., Nangoy, M., Fahri, F., Lupiyaningdyah, P., Sudiana, I. M., Juliandi, B., Travis, J. M. J., Papadopulos, A. S. T., & Algar, A. C. (2022). Fauxcurrence: simulating multi-species occurrences for null models in species distribution modelling and biogeography. *Ecography*, 2022(7), e05880. https://doi.org/10.1111/ecog.05880
+- Peterson, A. T., Papeş, M., & Soberón, J. (2008). Rethinking receiver operating characteristic analysis applications in ecological niche modeling. *Ecological Modelling*, 213(1), 63-72. https://doi.org/10.1016/j.ecolmodel.2007.11.008
+- Phillips, S. J., Dudík, M., Elith, J., Graham, C. H., Lehmann, A., Leathwick, J., & Ferrier, S. (2009). Sample selection bias and presence-only distribution models: implications for background and pseudo-absence data. *Ecological Applications*, 19(1), 181-197. https://doi.org/10.1890/07-2153.1
+- Raes, N., & ter Steege, H. (2007). A null-model for significance testing of presence-only species distribution models. *Ecography*, 30(5), 727-736. https://doi.org/10.1111/j.2007.0906-7590.05041.x
+- Real, R., Barbosa, A. M., & Vargas, J. M. (2006). Obtaining environmental favourability functions from logistic regression. *Environmental and Ecological Statistics*, 13(2), 237-245. https://doi.org/10.1007/s10651-005-0003-3
+- Ridder, G. I., Hardy, O. J., & Ovaskainen, O. (2024). Generating spatially realistic environmental null models with the shift-&-rotate approach helps evaluate false positives in species distribution modelling. *Methods in Ecology and Evolution*, 15(12), 2331-2342. https://doi.org/10.1111/2041-210X.14443
+- Shapley, L. S. (1953). A value for n-person games. In H. W. Kuhn & A. W. Tucker (Eds.), *Contributions to the Theory of Games, Volume II* (pp. 307-317). Princeton University Press.
+- Valavi, R., Elith, J., Lahoz-Monfort, J. J., & Guillera-Arroita, G. (2019). blockCV: An R package for generating spatially or environmentally separated folds for k-fold cross-validation of species distribution models. *Methods in Ecology and Evolution*, 10(2), 225-232. https://doi.org/10.1111/2041-210X.13107
+- Wagner, H. H., & Dray, S. (2015). Generating spatially constrained null models for irregularly spaced data using Moran spectral randomization methods. *Methods in Ecology and Evolution*, 6(10), 1169-1178. https://doi.org/10.1111/2041-210X.12407

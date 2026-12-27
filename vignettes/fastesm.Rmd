@@ -1,0 +1,634 @@
+---
+title: "Get started with fastesm"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Get started with fastesm}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>",
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  dpi = 320
+)
+local({
+  default_source <- knitr::knit_hooks$get("source")
+  knitr::knit_hooks$set(source = function(x, options) {
+    out <- default_source(x, options)
+    if (isTRUE(options$fold)) {
+      lbl <- if (is.character(options$fold_label) && nzchar(options$fold_label)) {
+        options$fold_label
+      } else {
+        "Show plotting code"
+      }
+      paste0(
+        "\n<details class=\"code-fold\"><summary>", lbl, "</summary>\n\n",
+        out,
+        "\n\n</details>\n"
+      )
+    } else {
+      out
+    }
+  })
+})
+```
+
+## Why use an Ensemble of Small Models (ESM)?
+
+Rare species often have only 10 to 40 confirmed occurrence records. Fitting a single species distribution model (SDM) with six or eight environmental predictors at once leaves too few records per parameter and invites severe overfitting. An **Ensemble of Small Models (ESM)** avoids this trap by fitting every possible two-predictor model separately and combining them into one weighted consensus (Breiner et al., 2015, 2018). Because every sub-model estimates only a simple bivariate surface, the ensemble stays stable even when records are scarce.
+
+This quickstart walks through a completely self-contained ESM workflow on a 30 x 30 km synthetic mountain landscape using only `fastesm`, `terra`, and `ggplot2`:
+
+1. Build a 1 km mountain landscape and sample presence and pseudo-absence records.
+2. Partition the records into shared cross-validation folds, fit a bivariate Random Forest ESM, and score pooled out-of-fold predictions.
+3. Project habitat suitability across the landscape and inspect exact additive cell-level Shapley explanations.
+4. Check whether the observed model beats random locations with a matched null test.
+
+## 1. Build a 30 x 30 km mountain landscape and sample pseudo-absences
+
+We create a 30 x 30 km projected mountain massif at 1 km resolution (900 land cells in `EPSG:3035`) with three standardised abiotic predictors:
+
+- `temp`: mean temperature, warmer on the southern and lower slopes and cooler near the central summit;
+- `aridity`: climatic dryness, higher on the dry western ridge and lower in the moist eastern valleys;
+- `slope`: topographic steepness, steepest along the mid-elevation flanks.
+
+We simulate **40 presence locations** along a clear ecological gradient (`plogis(2.8 * temp - 2.0 * aridity)`), so the virtual species strongly favours warm, moist cells while ignoring `slope`. Because presence-only data do not record surveyed absences, `esm_sample_pseudoabs()` draws **200 background (pseudo-absence) cells** across the 900-cell massif (an explicit 5:1 background-to-presence ratio sampling roughly a quarter of the landscape).
+
+```{r step-1}
+library(fastesm)
+library(terra)
+
+grid <- rast(
+  nrow = 30, ncol = 30,
+  xmin = 0, xmax = 30000, ymin = 0, ymax = 30000,
+  crs = "EPSG:3035"
+)
+cells <- xyFromCell(grid, seq_len(ncell(grid)))
+sx <- as.numeric(scale(cells[, 1]))
+sy <- as.numeric(scale(cells[, 2]))
+
+elevation <- exp(-0.45 * (sx^2 + sy^2)) * 1800
+t_raw <- -0.75 * elevation / 1000 - 0.55 * sy + 0.35 * sx
+temp <- as.numeric(scale(t_raw)) - 1.1
+aridity <- as.numeric(scale(-0.85 * sx + 0.35 * sy)) + 1.1
+slope <- as.numeric(scale(sqrt(sx^2 + sy^2) * exp(-0.35 * (sx^2 + sy^2))))
+
+environment <- c(
+  setValues(grid, temp),
+  setValues(grid, aridity),
+  setValues(grid, slope)
+)
+names(environment) <- c("temp", "aridity", "slope")
+elevation_r <- setValues(grid, elevation)
+
+set.seed(41)
+true_prob <- plogis(2.8 * temp - 2.0 * aridity)
+pres_idx <- sample.int(nrow(cells), size = 40, prob = true_prob)
+presences <- cells[pres_idx, , drop = FALSE]
+
+dataset <- esm_sample_pseudoabs(
+  presences,
+  environment,
+  method = "random",
+  n_pa = 200,
+  n_replicates = 1L,
+  seed = 42L
+)
+```
+
+```{r step-1-slots, echo = FALSE}
+knitr::kable(
+  data.frame(
+    `Slot / Call` = c("`dataset$y`", "`dataset$coords`", "`dataset$env_data`", "`dataset$pa_table`", "`dataset$n_pres` / `dataset$n_pa_per_rep`"),
+    `Type & size` = c(
+      sprintf("integer vector (%d)", length(dataset$y)),
+      sprintf("data.frame (%d x %d)", nrow(dataset$coords), ncol(dataset$coords)),
+      sprintf("data.frame (%d x %d)", nrow(dataset$env_data), ncol(dataset$env_data)),
+      sprintf("logical matrix (%d x %d)", nrow(dataset$pa_table), ncol(dataset$pa_table)),
+      sprintf("%d presences / %d PAs", dataset$n_pres, dataset$n_pa_per_rep)
+    ),
+    `Description` = c(
+      "Binary response: 1 for each presence, 0 for each pseudo-absence.",
+      "Projected x and y coordinates of every presence and pseudo-absence cell.",
+      "Predictor values extracted at every presence and pseudo-absence location.",
+      "Replicate membership mask showing which background rows belong to each PA draw.",
+      "Summary counts confirming the 5:1 background-to-presence calibration design."
+    ),
+    check.names = FALSE
+  ),
+  caption = "Contents of the esm_dataset object returned by esm_sample_pseudoabs()."
+)
+```
+
+## 2. Create shared folds, fit bivariate models, and score out-of-fold predictions
+
+Evaluating a model on the same points used to train it produces misleadingly optimistic scores. We therefore split `dataset` into cross-validation folds *before* fitting. Here we use four-fold stratified cross-validation (`stratified_kfold`) so every fold holds the same balance of presences and pseudo-absences; on real, spatially clustered surveys, prefer spatial block or `knndm` folds (summarised below).
+
+Passing one shared `folds` object into `esm_fit()` ensures all three bivariate pairs (`temp + aridity`, `temp + slope`, `aridity + slope`) are evaluated on identical held-out records. Each bivariate Random Forest is weighted by its out-of-fold Somers' *D*, and `esm_evaluate()` scores the pooled out-of-fold consensus across discrimination (`AUC`, `AUC_PR`, `MaxTSS`) and presence-only rank agreement (`CBI`, `SFBI`). Compact tree counts (`num_trees = 64L`, `cv_num_trees = 40L`) keep this CRAN vignette fast; production studies typically use 500 to 1,000 trees.
+
+```{r step-2}
+folds <- esm_make_folds(
+  dataset,
+  method = "stratified_kfold",
+  k = 4L,
+  seed = 43L
+)
+fit <- esm_fit(
+  dataset,
+  folds = folds,
+  algorithm = "rf",
+  num_trees = 64L,
+  cv_num_trees = 40L,
+  n_threads = 1L,
+  seed = 44L
+)
+evaluation <- esm_evaluate(fit, sfbi_method = "kde")
+```
+
+```{r step-2-eval, echo = FALSE}
+m <- evaluation$metrics
+eval_tbl <- data.frame(
+  Metric = c("AUC", "AUC_PR", "Somers_D", "MaxTSS", "CBI", "SFBI", "Threshold"),
+  Value = c(m$AUC, m$AUC_PR, m$Somers_D, m$MaxTSS, m$CBI, m$SFBI, m$Threshold),
+  Meaning = c(
+    "Probability a random presence ranks above a random background point (0.5 = chance, 1.0 = perfect).",
+    "Area under the precision-recall curve; sensitive to rare-species false positives.",
+    "Rescaled AUC (2 * AUC - 1) used to weight bivariate sub-models.",
+    "Maximum True Skill Statistic (sensitivity + specificity - 1) across thresholds.",
+    "Continuous Boyce Index measuring whether presences concentrate in high-suitability bins.",
+    "KDE density-ratio proxy. Values near one indicate monotonic P:E agreement.",
+    "Suitability cutoff optimising binary presence/absence classification."
+  )
+)
+knitr::kable(
+  eval_tbl,
+  digits = 3,
+  caption = "Pooled out-of-fold evaluation metrics for the bivariate Random Forest ESM."
+)
+```
+
+```{r step-2-slots, echo = FALSE}
+knitr::kable(
+  data.frame(
+    `Slot / Call` = c("`fit$pair_weights`", "`fit$oof_ens`", "`fit$var_contrib`", "`evaluation$metrics`", "`evaluation$thresholds`"),
+    `Type & size` = c(
+      sprintf("data.frame (%d bivariate pairs)", nrow(fit$pair_weights)),
+      sprintf("numeric vector (%d observations)", length(fit$oof_ens)),
+      sprintf("data.frame (%d predictors)", nrow(fit$var_contrib)),
+      sprintf("1-row data.frame (%d metrics)", ncol(evaluation$metrics)),
+      sprintf("named list (%d threshold rules)", length(evaluation$thresholds))
+    ),
+    `Description` = c(
+      "Per-pair cross-validated scores and final ensemble weights.",
+      "Pooled out-of-fold consensus suitability for every calibration observation.",
+      "Relative share of total ensemble weight carried by each predictor.",
+      "Headline discrimination, calibration, and threshold metrics.",
+      "Alternative binary thresholds (optimal composite, MSSS, equal sensitivity/specificity, p10)."
+    ),
+    check.names = FALSE
+  ),
+  caption = "Contents of the fitted esm_fit and esm_eval objects."
+)
+```
+
+Each of the three predictor pairs has a 64-tree forest, with 40 trees per cross-validation fit. We use the pooled out-of-fold predictions for weighting and scoring. CBI and the KDE proxy describe rank agreement between suitability and the predicted-to-expected (P:E) ratio. Here `sfbi_method = "kde"` uses reflected densities. Set `sfbi_method = "gam"` for the smoother of Liu et al. (2025). High rank agreement cannot establish absolute occurrence probabilities.
+
+### Compiled bivariate learners in `fastesm`
+
+While this quickstart uses Random Forest (`"rf"`), `esm_fit()` and `esm_fit_multi()` support 12 compiled C++17 bivariate learners spanning three prediction scales. Keep prediction scales separate when assembling multi-algorithm ensembles:
+
+```{r learner-table, echo = FALSE}
+learner_tbl <- data.frame(
+  Algorithm = c(
+    "`rf`", "`glm`", "`gam`", "`ann`", "`gbm`", "`maxnet`",
+    "`sre`", "`mars`", "`svm`", "`firth_glm`", "`ppm`", "`qda`"
+  ),
+  Method = c(
+    "Downsampled Random Forest (`bivrfexact`)",
+    "Binomial GLM (linear/quadratic)",
+    "Thin-plate spline GAM",
+    "Single-hidden-layer neural network",
+    "Gradient-boosted decision trees",
+    "Regularised MaxEnt (cloglog link)",
+    "Surface Range Envelope (bioclimatic box)",
+    "Multivariate Adaptive Regression Splines",
+    "Radial-basis Support Vector Machine",
+    "Firth bias-reduced logistic GLM",
+    "Penalised Poisson point process",
+    "Regularised Quadratic Discriminant Analysis"
+  ),
+  `Prediction scale` = c(
+    rep("`probability` [0, 1]", 10),
+    "`intensity` (>= 0)",
+    "`niche_distance` (or `probability` with `mode = 'posterior'`)"
+  ),
+  `Best used for` = c(
+    "Flexible non-linear thresholds with strong default stability",
+    "Smooth parametric baselines and transparent extrapolation",
+    "Smooth non-linear curves without sharp tree steps",
+    "Smooth flexible interactions on continuous gradients",
+    "Sequential boosted trees capturing subtle additive structure",
+    "Presence-background modelling with L1 regularisation",
+    "Conservative rectangular climatic-envelope bounds",
+    "Piecewise-linear hinge responses with rapid evaluation",
+    "Margin-based boundaries in curved environmental space",
+    "Very small sample sizes prone to quasi-complete separation",
+    "Explicit spatial point-process intensity with effort offsets",
+    "Ellipsoidal niche-distance boundaries around occupied climate"
+  ),
+  check.names = FALSE
+)
+knitr::kable(
+  learner_tbl,
+  caption = "Compiled bivariate learners supported by esm_fit() and esm_fit_multi()."
+)
+```
+
+### Cross-validation schemes in `fastesm`
+
+Choosing an appropriate fold split determines whether validation scores reflect genuine transferability or simple spatial proximity. `esm_make_folds()` implements ten partitioning schemes:
+
+```{r cv-table, echo = FALSE}
+cv_tbl <- data.frame(
+  Method = c(
+    "`spatial_block`", "`spatial_block_opt`", "`spatial_band`", "`knndm`",
+    "`spatial_autocor`", "`env_block`", "`gradient_strat`",
+    "`stratified_kfold`", "`repeated_split`", "`loo`"
+  ),
+  `How it partitions data` = c(
+    "Assigns spatial checkerboard grid blocks across folds.",
+    "Optimises block size and grid offset to balance presence counts.",
+    "Splits the domain into longitudinal or latitudinal strips.",
+    "Matches train-to-test nearest-neighbour distances to the prediction domain.",
+    "Sizes spatial blocks automatically from variogram autocorrelation range.",
+    "Clusters observations in multivariate environmental space (k-means).",
+    "Stratifies folds along one key environmental gradient.",
+    "Random k-fold split preserving presence/background ratio.",
+    "Repeated random train/test splits (e.g., 70/30 across 10 runs).",
+    "Leave-one-out jackknife holding out one presence at a time."
+  ),
+  `When to use it` = c(
+    "General-purpose spatial evaluation on clustered surveys.",
+    "When fixed spatial blocks leave some folds short on presences.",
+    "Testing geographic transfer along a directional corridor or transect.",
+    "Predicting across a mapped study region with at least 15 presences.",
+    "When predictor spatial autocorrelation range should govern block width.",
+    "Testing transferability into distinct climate zones or future climates.",
+    "Balancing representation across an elevation or moisture gradient.",
+    "Quick baseline checks or well-dispersed random survey designs.",
+    "Very small occurrence counts where k-fold blocks become too sparse.",
+    "Ultra-rare species (< 10-12 occurrences) needing maximum training data."
+  ),
+  check.names = FALSE
+)
+knitr::kable(
+  cv_tbl,
+  caption = "Cross-validation partitioning schemes available in esm_make_folds()."
+)
+```
+
+## 3. Project across the massif and read exact Shapley explanations
+
+`esm_project()` streams the fitted bivariate ensemble across every cell of the 30 x 30 km raster. Next, `esm_shapley()` computes **exact closed-form interventional Shapley values** for individual grid cells (Shapley, 1953; Lundberg & Lee, 2017; Janzing et al., 2020; Chen et al., 2020).
+
+Shapley values carry a simple, additive interpretation:
+
+- Begin at the **baseline average suitability** predicted across the reference background sample (`explanation$baseline`, a single scalar near 0.25 to 0.35 on this massif).
+- For any target cell, each predictor receives a signed push: a **positive** value means that cell's predictor value pushes suitability *above* average, whereas a **negative** value pushes it *below* average.
+- Summing the baseline plus all predictor pushes reproduces the cell's exact predicted suitability (`baseline + temp + aridity + slope = suitability`, up to rounding).
+
+```{r step-3}
+projection <- esm_project(
+  fit,
+  scenarios = list(baseline = environment),
+  return_matrices = TRUE,
+  n_threads = 1L
+)
+
+predictors <- as.data.frame(environment)
+bg_sample <- predictors[seq(1, nrow(predictors), by = 5), ]
+sample_cells <- c(35, 165, 450, 735, 865)
+
+explanation <- esm_shapley(
+  fit,
+  background = bg_sample,
+  newdata = predictors[sample_cells, ],
+  n_threads = 1L
+)
+```
+
+```{r step-3-table, echo = FALSE}
+shap_df <- data.frame(
+  cell = sample_cells,
+  baseline = rep(explanation$baseline, length(sample_cells)),
+  temp = explanation$shapley[, "temp"],
+  aridity = explanation$shapley[, "aridity"],
+  slope = explanation$shapley[, "slope"],
+  reconstructed = explanation$baseline + rowSums(explanation$shapley),
+  suitability = projection$suitability[sample_cells, 1]
+)
+knitr::kable(
+  shap_df,
+  digits = 3,
+  caption = "Exact additive Shapley decomposition for five cells spanning the 30 x 30 km massif: baseline + temp + aridity + slope equals projected suitability."
+)
+```
+
+```{r step-3-slots, echo = FALSE}
+knitr::kable(
+  data.frame(
+    `Slot / Call` = c("`projection$suitability`", "`projection$shape`", "`explanation$baseline`", "`explanation$shapley`", "`explanation$global_importance`"),
+    `Type & size` = c(
+      sprintf("numeric matrix (%d x %d)", nrow(projection$suitability), ncol(projection$suitability)),
+      sprintf("numeric matrix (%d x %d)", nrow(projection$shape), ncol(projection$shape)),
+      sprintf("numeric scalar (%.3f)", explanation$baseline),
+      sprintf("numeric matrix (%d x %d)", nrow(explanation$shapley), ncol(explanation$shapley)),
+      sprintf("data.frame (%d predictors)", nrow(explanation$global_importance))
+    ),
+    `Description` = c(
+      "Projected suitability per valid land cell (rows) and scenario (columns).",
+      "Symmetric Shape extrapolation distance per cell and scenario.",
+      "Mean predicted suitability across the background sample (starting point of every explanation).",
+      "Per-cell additive contribution of each predictor to predicted suitability.",
+      "Mean absolute Shapley contribution ranking global predictor influence."
+    ),
+    check.names = FALSE
+  ),
+  caption = "Contents of the esm_projection and esm_shapley objects."
+)
+```
+
+Cool, dry cells show negative `temp` and `aridity` contributions pulling suitability below the baseline, warm, moist eastern cells show positive pushes lifting suitability near 0.90, and `slope` stays near zero because the simulated species ignores slope.
+
+```{r suitability-map, eval = requireNamespace("ggplot2", quietly = TRUE), fold = TRUE, fold_label = "Show suitability map code", fig.width = 6.2, fig.height = 6.3, fig.cap = "Projected suitability on the 30 x 30 km synthetic massif with hillshading and 40 presence locations.", fig.alt = "Hillshaded habitat suitability map on a 30 by 30 km synthetic mountain massif with 40 presence points concentrated on warm, moist eastern and southern slopes."}
+library(ggplot2)
+
+relief <- terrain(
+  elevation_r * 6,
+  v = c("slope", "aspect"),
+  unit = "radians"
+)
+hillshade <- shade(
+  relief[["slope"]], relief[["aspect"]],
+  angle = 38, direction = 315
+)
+
+massif <- data.frame(
+  x = cells[, 1] / 1000,
+  y = cells[, 2] / 1000,
+  suitability = projection$suitability[, 1],
+  shadow = 1 - values(hillshade)[, 1]
+)
+massif$shadow[is.na(massif$shadow)] <- median(
+  massif$shadow, na.rm = TRUE
+)
+pres_km <- data.frame(
+  x = presences[, 1] / 1000,
+  y = presences[, 2] / 1000
+)
+
+pal_suit <- c(
+  "#224B5E", "#4A7D82", "#94B594", "#EDC775",
+  "#E09351", "#DF7E66", "#B75347", "#6D2F20"
+)
+
+ggplot(massif, aes(x, y)) +
+  geom_raster(aes(fill = suitability)) +
+  geom_raster(aes(alpha = shadow), fill = "#0B1622") +
+  geom_point(
+    data = pres_km,
+    shape = 21, fill = "#FFFFFF", colour = "#12201E",
+    size = 2.3, stroke = 0.65
+  ) +
+  scale_fill_gradientn(
+    colours = pal_suit,
+    limits = c(0, 1),
+    guide = guide_colorbar(
+      title.position = "top",
+      title.hjust = 0.5,
+      barheight = grid::unit(4.0, "mm"),
+      frame.colour = "#2B3A42",
+      frame.linewidth = 0.4,
+      ticks.colour = "#2B3A42",
+      theme = theme(
+        legend.key.width = grid::unit(1, "null"),
+        legend.margin = ggplot2::margin(0, 0, 0, 0)
+      )
+    )
+  ) +
+  scale_alpha(range = c(0, 0.52), guide = "none") +
+  scale_x_continuous(breaks = seq(5, 25, by = 5)) +
+  scale_y_continuous(breaks = seq(5, 25, by = 5)) +
+  coord_equal(expand = FALSE) +
+  labs(
+    x = "Easting (km)",
+    y = "Northing (km)",
+    fill = "Projected suitability"
+  ) +
+  theme_minimal(base_size = 12.2) +
+  theme(
+    plot.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.background = element_rect(fill = "#FFFFFF", colour = NA),
+    legend.position = "bottom",
+    legend.title = element_text(hjust = 0.5, face = "bold"),
+    panel.grid = element_blank(),
+    panel.border = element_rect(
+      fill = NA, colour = "#3A4A5A", linewidth = 0.4
+    ),
+    plot.margin = ggplot2::margin(8, 16, 8, 8)
+  )
+```
+
+Computing local Shapley values across 150 evenly spaced cells summarises both *which* predictors matter most (vertical ordering) and *how* high versus low values move suitability (point colour). Warm cells (red `temp`) and moist cells (blue `aridity`) lift suitability strongly, while `slope` clusters tightly around zero.
+
+```{r shapley-plot, eval = requireNamespace("ggplot2", quietly = TRUE), fold = TRUE, fold_label = "Show Shapley beeswarm code", fig.width = 6.8, fig.height = 3.8, fig.cap = "Local Shapley contributions across 150 cells on the 30 x 30 km massif, ordered by mean absolute contribution and coloured by predictor value.", fig.alt = "Beeswarm plot of exact Shapley contributions for temp, aridity, and slope across 150 massif cells, showing positive pushes from warm temperatures and moist values while slope stays near zero."}
+explained_rows <- predictors[seq(3, nrow(predictors), by = 6), ]
+local_effects <- esm_shapley(
+  fit,
+  background = bg_sample,
+  newdata = explained_rows,
+  n_threads = 1L
+)
+importance <- sort(colMeans(abs(local_effects$shapley)))
+shap_cols <- colnames(local_effects$shapley)
+val_ranks <- apply(explained_rows[shap_cols], 2, rank)
+
+contributions <- data.frame(
+  predictor = factor(
+    rep(shap_cols, each = nrow(explained_rows)),
+    levels = names(importance)
+  ),
+  shapley = as.vector(local_effects$shapley),
+  value = as.vector(val_ranks) / nrow(explained_rows)
+)
+
+ggplot(contributions, aes(shapley, predictor, fill = value)) +
+  geom_vline(
+    xintercept = 0, colour = "#5A6B78",
+    linewidth = 0.45, linetype = "dashed"
+  ) +
+  geom_point(
+    position = position_jitter(width = 0, height = 0.22, seed = 46),
+    shape = 21, colour = "white", stroke = 0.25, size = 2.3
+  ) +
+  scale_fill_gradientn(
+    colours = c("#2166AC", "#E5E2D9", "#9E1B32"),
+    limits = c(0, 1),
+    breaks = c(0, 0.5, 1),
+    labels = c("Low", "Mid", "High"),
+    guide = guide_colorbar(
+      title.position = "top",
+      title.hjust = 0.5,
+      barheight = grid::unit(4.0, "mm"),
+      frame.colour = "#2B3A42",
+      frame.linewidth = 0.4,
+      ticks.colour = "#2B3A42",
+      theme = theme(
+        legend.key.width = grid::unit(1, "null"),
+        legend.margin = ggplot2::margin(0, 0, 0, 0)
+      )
+    )
+  ) +
+  labs(
+    x = "Shapley contribution to predicted suitability",
+    y = NULL,
+    fill = "Predictor value"
+  ) +
+  theme_minimal(base_size = 12.2) +
+  theme(
+    plot.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    legend.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "bottom",
+    plot.margin = ggplot2::margin(8, 16, 8, 8)
+  )
+```
+
+## 4. Test whether the model beats random locations
+
+With small samples, flexible learners can occasionally score above 0.50 `AUC` by chance alone. `esm_null_test()` verifies whether the observed ESM genuinely outperforms null models refitted to random presence sets drawn from the same landscape (Raes & ter Steege, 2007; Bohl et al., 2019).
+
+Run the null replicates with the **exact same learner and settings** used in Step 2 (`algorithm = "rf"`, `num_trees = 64L`, `cv_num_trees = 40L`, shared `folds`) and compare directly against `obs_eval = evaluation`. Nine replicates keep this CRAN vignette quick; publication analyses should use at least 99 to 999 replicates.
+
+```{r step-4}
+null_test <- esm_null_test(
+  dataset,
+  obs_eval = evaluation,
+  folds = folds,
+  method = "random",
+  env_raster = environment,
+  n_rep = 9L,
+  algorithm = "rf",
+  fit_args = list(num_trees = 64L, cv_num_trees = 40L),
+  compute_or10 = FALSE,
+  n_workers = 1L,
+  seed = 45L
+)
+```
+
+```{r step-4-table, echo = FALSE}
+keep_m <- c("AUC", "AUC_PR", "MaxTSS", "CBI")
+null_tbl <- null_test$summary[null_test$summary$metric %in% keep_m,
+                              c("metric", "observed", "null_mean", "null_sd", "z_score", "p_value")]
+knitr::kable(
+  null_tbl,
+  digits = 3,
+  row.names = FALSE,
+  caption = "Observed bivariate RF ESM scores compared against nine matched random-location RF null refits."
+)
+```
+
+```{r step-4-slots, echo = FALSE}
+knitr::kable(
+  data.frame(
+    `Slot / Call` = c("`null_test$summary`", "`null_test$null_dist`", "`null_test$observed`"),
+    `Type & size` = c(
+      sprintf("data.frame (%d metrics)", nrow(null_test$summary)),
+      sprintf("data.frame (%d replicates x %d cols)", nrow(null_test$null_dist), ncol(null_test$null_dist)),
+      sprintf("named numeric vector (%d)", length(null_test$observed))
+    ),
+    `Description` = c(
+      "Observed score, null mean and SD, z-score, and one-sided empirical p-value per metric.",
+      "Full table of replicate-by-replicate scores produced by the null fits.",
+      "Observed model metrics matched against the null replicates."
+    ),
+    check.names = FALSE
+  ),
+  caption = "Contents of the esm_null_test object."
+)
+```
+
+Across every metric, the observed RF ensemble (red diamond) sits well above the nine random-location RF refits (grey circles), confirming a genuine environmental signal instead of overfitting.
+
+```{r null-plot, eval = requireNamespace("ggplot2", quietly = TRUE), fold = TRUE, fold_label = "Show null-test chart code", fig.width = 6.4, fig.height = 3.3, fig.cap = "Observed RF ESM scores (red diamonds) compared against nine random-location RF null refits (grey circles).", fig.alt = "Dot chart comparing observed out-of-fold AUC, AUC_PR, MaxTSS, and CBI as red diamonds well above nine random-location null refits shown as grey circles."}
+metrics <- c("AUC", "AUC_PR", "MaxTSS", "CBI")
+refits <- stack(null_test$null_dist[metrics])
+observed <- data.frame(
+  ind = factor(metrics, levels = metrics),
+  values = as.numeric(null_test$observed[metrics])
+)
+
+ggplot(refits, aes(values, ind)) +
+  geom_vline(
+    xintercept = 0.5, colour = "#BCC9C5",
+    linetype = "dotted", linewidth = 0.6
+  ) +
+  geom_point(colour = "#5A6B78", size = 2.4, alpha = 0.72) +
+  geom_point(
+    data = observed,
+    shape = 23, size = 4.0, fill = "#9C1C30",
+    colour = "white", stroke = 0.7
+  ) +
+  scale_y_discrete(limits = rev(metrics)) +
+  labs(x = "Out-of-fold score", y = NULL) +
+  theme_minimal(base_size = 12.2) +
+  theme(
+    plot.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.grid.minor = element_blank(),
+    plot.margin = ggplot2::margin(8, 14, 8, 8)
+  )
+```
+
+## Practical rules of thumb
+
+- **Constrain pseudo-absences to the accessible area:** crop or mask predictors to the species' realistic dispersal domain (`esm_accessible_area()`) before sampling background cells, and apply target-group weighting (`esm_kde_bias()`) whenever surveys cluster along roads or trails.
+- **Keep one shared fold object across pairs and learners:** pass identical `folds` into `esm_fit()` and `esm_fit_multi()` so out-of-fold scores compare models directly instead of differing by random splits.
+- **Pair additive Shapley values with accuracy metrics:** high `AUC` alone cannot guarantee ecological realism; inspecting `esm_shapley()` verifies that biologically meaningful predictors move suitability in the expected direction.
+- **Match the null learner to the observed fit:** supply identical `algorithm`, `folds`, and `fit_args` to `esm_null_test()` so significance tests isolate ecological signal from learner behaviour.
+
+## Next steps: Crete Virtual Flora guides
+
+**Crete elevation data**
+
+produced using Copernicus WorldDEM™-90 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved.
+
+The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM™-90.
+
+GPL-3 covers the package code. The Copernicus licence governs the elevation data and their derivatives. If you grant others the right to distribute the original or modified data or communicate them to the public, you must bind them to Article 6(a)–(d), including the applicable source and liability notices and the prohibition on implying official endorsement.
+
+Four focused deep-dive articles expand every stage of `fastesm` on the synthetic Crete Virtual Flora (`EPSG:2100`, 1 km predictors and 250 m topography derived from Copernicus WorldDEM™-90):
+
+1. [Data preparation, accessible area M, and pseudo-absences](https://kkougiou.github.io/fastesm/articles/01-data-prep-m-and-pseudoabsences.html)
+2. [Cross-validation, multi-learner ESMs, nulls, and Shapley](https://kkougiou.github.io/fastesm/articles/02-cv-multilearner-esms-and-explainability.html)
+3. [Multi-scenario projection, extrapolation, and range cubes](https://kkougiou.github.io/fastesm/articles/03-projection-extrapolation-and-cubes.html)
+4. [Niche dynamics, dispersal, ODMAP v1.0, and prediction scales](https://kkougiou.github.io/fastesm/articles/04-niche-dispersal-odmap-and-scales.html)
+
+## References
+
+- Bohl, C. L., Kass, J. M., & Anderson, R. P. (2019). A new null model approach to quantify performance and significance for ecological niche models of species distributions. *Journal of Biogeography*, 46(6), 1101-1111. https://doi.org/10.1111/jbi.13573
+- Breiner, F. T., Guisan, A., Bergamini, A., & Nobis, M. P. (2015). Overcoming limitations of modelling rare species by using ensembles of small models. *Methods in Ecology and Evolution*, 6(10), 1210-1218. https://doi.org/10.1111/2041-210X.12403
+- Breiner, F. T., Nobis, M. P., Bergamini, A., & Guisan, A. (2018). Optimizing ensembles of small models for predicting the distribution of species with few occurrences. *Methods in Ecology and Evolution*, 9(4), 802-808. https://doi.org/10.1111/2041-210X.12957
+- Chen, H., Janizek, J. D., Lundberg, S., & Lee, S.-I. (2020). True to the model or true to the data? *arXiv preprint*, arXiv:2006.16234. https://doi.org/10.48550/arXiv.2006.16234
+- Janzing, D., Minorics, L., & Bloebaum, P. (2020). Feature relevance quantification in explainable AI: A causal problem. *Proceedings of Machine Learning Research*, 108, 2907-2916. https://proceedings.mlr.press/v108/janzing20a.html
+- Liu, C., Newell, G., White, M., & Machunter, J. (2025). Improving the estimation of the Boyce index using statistical smoothing methods for evaluating species distribution models with presence-only data. *Ecography*, 2025(1), e07218. https://doi.org/10.1111/ecog.07218
+- Lundberg, S. M., & Lee, S.-I. (2017). A unified approach to interpreting model predictions. *Advances in Neural Information Processing Systems*, 30, 4765-4774.
+- Raes, N., & ter Steege, H. (2007). A null-model for significance testing of presence-only species distribution models. *Ecography*, 30(5), 727-736. https://doi.org/10.1111/j.2007.0906-7590.05041.x
+- Shapley, L. S. (1953). A value for n-person games. In H. W. Kuhn & A. W. Tucker (Eds.), *Contributions to the Theory of Games, Volume II* (pp. 307-317). Princeton University Press.

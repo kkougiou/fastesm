@@ -1,0 +1,147 @@
+url: https://kkougiou.github.io/fastesm/
+
+code:
+  width: 72
+
+template:
+  package: esmversetemplate
+  bootstrap: 5
+  light-switch: true
+  math-rendering: katex
+  opengraph:
+    image:
+      src: man/figures/logo.png
+      alt: fastesm
+
+navbar:
+  components:
+    articles:
+      text: Articles
+      menu:
+        - text: "1. Data preparation, accessible area M, and pseudo-absences"
+          href: articles/01-data-prep-m-and-pseudoabsences.html
+        - text: "2. Cross-validation, multi-learner ESMs, nulls, and Shapley"
+          href: articles/02-cv-multilearner-esms-and-explainability.html
+        - text: "3. Multi-scenario projection, extrapolation, and range cubes"
+          href: articles/03-projection-extrapolation-and-cubes.html
+        - text: "4. Niche dynamics, dispersal, ODMAP v1.0, and prediction scales"
+          href: articles/04-niche-dispersal-odmap-and-scales.html
+
+articles:
+  - title: Get started
+    navbar: ~
+    contents:
+      - fastesm
+  - title: Crete Virtual Flora workflows
+    desc: Focused, precomputed end-to-end tutorials on the synthetic Crete Virtual Flora (EPSG:2100).
+    contents:
+      - articles/01-data-prep-m-and-pseudoabsences
+      - articles/02-cv-multilearner-esms-and-explainability
+      - articles/03-projection-extrapolation-and-cubes
+      - articles/04-niche-dispersal-odmap-and-scales
+
+reference:
+  - title: "Start Here: Core Workflow"
+    desc: >
+      Check the inputs, sample pseudo-absences and screen predictors. Fit a model,
+      evaluate out-of-fold predictions, project and map uncertainty.
+      For multiple algorithms on shared folds, use [`esm_fit_multi()`](esm_fit_multi.html).
+      For the area of applicability, see [`esm_aoa()`](esm_aoa.html).
+    contents:
+      - esm_preflight
+      - esm_sample_pseudoabs
+      - esm_select_predictors
+      - esm_fit
+      - esm_evaluate
+      - esm_project
+      - esm_uncertainty_map
+  - title: Data Preparation, Thinning & Pseudo-Absences
+    desc: Check predictor datasets, clean occurrences, select thinning distance, delineate M, and sample pseudo-absences.
+    contents:
+      - esm_clean_occurrences
+      - esm_select_thinning
+      - esm_accessible_area
+      - esm_kde_bias
+      - esm_infer_target_absences
+      - esm_mask_habitat
+  - title: Predictor Screening, Encoding & Cross-Validation
+    desc: Collinearity/VIF filtering, leak-free encoding, forward feature selection, and spatial/environmental folds.
+    contents:
+      - esm_make_folds
+      - esm_tune
+  - title: Multi-Algorithm ESM Fitting, Consensus, Nested Validation & Null Tests
+    desc: Fit bivariate ESMs, build consensus ensembles, and run nested validation and spatial null tests.
+    contents:
+      - esm_batch_run
+      - esm_cohort_bh
+      - esm_favourability
+      - esm_null_models
+      - esm_fit_multi
+      - esm_ensemble
+      - esm_fit_nested_ffs
+      - esm_fit_nested
+      - esm_project_nested
+      - esm_geo_null
+      - esm_null_test
+      - esm_null_study
+      - esm_run_study
+  - title: Evaluation, Robust SFBI & Diagnostics
+    desc: Pooled OOF evaluation, five-basis GAM SFBI, Partial ROC, permutation variable importance, Shapley, ALE, and variance partitioning.
+    contents:
+      - esm_compare_algorithms
+      - esm_sfbi
+      - esm_proc
+      - esm_niche_signal
+      - esm_varimp_perm
+      - esm_shapley
+      - esm_ale
+      - esm_explain_shift
+      - esm_variance_partition
+  - title: Multi-Scenario Projection, Extrapolation, Uncertainty & Range Cubes
+    desc: Chunked-streaming exact projection, spatial uncertainty, AOA/Shape/MESS/ExDet novelty, range-size change, and esm_cube I/O.
+    contents:
+      - predict.esm_fit
+      - esm_aoa
+      - esm_calc_shape
+      - esm_calc_mess
+      - esm_calc_exdet
+      - esm_limiting_factor
+      - esm_truncate_extrapolation
+      - esm_calc_src
+      - esm_cube_merge
+      - esm_cube_open
+      - esm_cube_slice
+      - esm_cube_richness
+      - esm_cube_to_raster
+      - esm_niche_exposure
+  - title: Niche Overlap, Vulnerability, Spatial Restriction & Dispersal
+    desc: PCA-env niche dynamics, ellipsoid overlap, range-break tests, CNFA, phylogenetic niche imputation, spatial restrictions, and dispersal simulation.
+    contents:
+      - esm_niche_overlap
+      - esm_niche_matrix
+      - esm_niche_breadth
+      - esm_niche_truncation
+      - esm_ellipsoid_overlap
+      - esm_rangebreak_test
+      - esm_cnfa
+      - esm_phylo_impute_niche
+      - esm_restrict_projection
+      - esm_dispersal_constrain
+      - esm_simulate_dispersal
+  - title: Reporting, ODMAP v1.0 & Visualization
+    desc: ODMAP v1.0 extraction and optional file export, automated HTML reports, evaluation strips, and S3 plot diagnostics.
+    contents:
+      - esm_extract_odmap
+      - esm_report
+      - esm_eval_strip
+      - esm_plot_eval_strip
+      - esm_plots
+
+home:
+  links:
+    - text: R-universe
+      href: https://kkougiou.r-universe.dev
+    - text: GitHub releases and Zenodo archive links
+      href: https://github.com/kkougiou/fastesm/releases
+    - text: Full benchmark tables
+      href: BENCHMARKS.html

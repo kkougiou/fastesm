@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use this software in your research, please cite it as below."
+title: "fastesm: Fast, Exact, Region-Agnostic Multi-Algorithm Ensembles of Small Models"
+version: 2.4.0
+license: GPL-3.0-only
+repository-code: "https://github.com/kkougiou/fastesm"
+url: "https://kkougiou.github.io/fastesm"
+authors:
+  - family-names: Kougioumoutzis
+    given-names: Konstantinos
+    email: kkougiou@aua.gr
+    orcid: https://orcid.org/0000-0002-6938-3025
+keywords:
+  - Ensembles of Small Models
+  - Species Distribution Modeling
+  - Random Forest
+  - Conservation Biogeography
+  - C++17
+  - R package
+
+date-released: 2026-12-27

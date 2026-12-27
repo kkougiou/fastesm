@@ -1,0 +1,18 @@
+{
+  "upload_type": "software",
+  "title": "fastesm: Fast, Exact, Region-Agnostic Multi-Algorithm Ensembles of Small Models",
+  "version": "2.4.0",
+  "description": "Modular, region-agnostic multi-algorithm Ensemble of Small Models (ESM) workflow built on exact compiled C++17 OpenMP evaluators ('bivrfexact' for Random Forest plus native C++17 engines for GLM, GAM, ANN, GBM, MaxEnt, SRE, MARS, radial-basis SVM, Firth logistic regression ('firth_glm'), penalised Poisson point processes ('ppm') and regularised quadratic discriminant analysis ('qda')). Provides composable, metadata-tracked stages for preflight stack checks, NA homogenization, occurrence cleaning, automated thinning selection, accessible-area delineation and multi-replicate pseudo-absence sampling, collinearity/VIF screening and nested forward feature selection, adaptive spatial/environmental, heuristic spatial-block, and C++17 kNNDM cross-validation, shared-fold hyperparameter tuning, single- and multi-algorithm ESM fitting, comparison and consensus ensembling, pooled and independently thresholded nested evaluation, null tests, permutation variable importance, partial dependence and extrapolation diagnostics, evaluation strips and niche-shift plots, chunked-streaming exact multi-scenario projection with bootstrap/algorithm uncertainty and C++17 KD-tree Shape novelty (Euclidean and Mahalanobis), temporal scenario interpolation, MSDM spatial restriction, C++17 PCA-env niche overlap, constrained dispersal, multi-scale range-size change, bit-packed binary range cubes ('esm_cube'), and ODMAP v1.0 export.",
+  "creators": [
+    {
+      "name": "Kougioumoutzis, Konstantinos",
+      "orcid": "0000-0002-6938-3025"
+    }
+  ],
+  "license": "GPL-3.0-only",
+  "keywords": [
+    "species distribution modelling",
+    "ensembles of small models",
+    "spatial cross-validation"
+  ]
+}

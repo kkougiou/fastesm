@@ -1,0 +1,30 @@
+test_that("only supported numeric LQP calls reach the native path", {
+  set.seed(250)
+  x <- data.frame(a = rnorm(80), b = rnorm(80))
+  y <- rep(c(1L, 0L), c(20, 60))
+  args <- list(classes = "lqp")
+  try_fit <- function(x, args, balance) .fesm_try_lqp(x, y, balance, args, 29L, 1L)
+  expect_null(try_fit(x, list(), "none")$model)
+  expect_null(try_fit(x, list(classes = "lqhp"), "none")$model)
+  expect_null(try_fit(x, args, "equal_weight")$model)
+  expect_null(try_fit(transform(x, a = 0), args, "downsampled")$model)
+  expect_null(try_fit(transform(x, a = factor(a)), args, "none")$model)
+  input <- list(x = as.matrix(x), y = y)
+  invalid <- list(x = matrix(1, 80, 2), y = y)
+  run <- function(t) maxnet_lqp_fit_cpp(list(input, invalid, input), 1, t)$fits
+  fits <- run(1L)
+  expect_identical(fits, run(12L))
+  expect_identical(fits[[1]], fits[[3]])
+  expect_identical(fits[[2]]$error, "Constant predictors")
+  skip_if_not_installed("maxnet")
+  for (balance in c("none", "downsampled")) {
+    actual <- try_fit(x, args, balance)$model
+    ref <- .fesm_fit_biv_nonrf("maxnet", x, y, balance, args, 29L)
+    expect_identical(actual$actual, "maxnet_lqp_fit_cpp")
+    expect_identical(actual$class_balance_effective, ref$class_balance_effective)
+    query <- rbind(x, data.frame(a = 1000, b = -1000))
+    p <- .fesm_pred_biv_nonrf(actual, query)
+    q <- .fesm_pred_biv_nonrf(ref, query)
+    expect_lte(max(abs(p - q)), 1e-6)
+  }
+})
